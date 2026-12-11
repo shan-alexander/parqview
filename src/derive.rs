@@ -38,32 +38,29 @@ pub fn detect_derived(path: &Path) -> Result<Vec<DerivedCol>> {
     let mut currency_sources: Vec<String> = Vec::new();
     let mut numeric_sources: Vec<String> = Vec::new();
 
+    // One statement, one scan plan per column inside it. Avoids a DuckDB
+    // process per varchar column.
+    let r = duck::query_json(&sample_classification_sql(&base, &cols))?;
     for col in &cols {
-        let qn = quote_ident(col);
-        // Sample filled rows (up to 500) for classification.
-        let cur_pred = currency_match_sql("v");
-        let num_pred = plain_numeric_match_sql("v");
-        let sql = format!(
-            "WITH s AS (\
-                SELECT cast({qn} AS VARCHAR) AS v FROM {base} \
-                WHERE {qn} IS NOT NULL AND trim(cast({qn} AS VARCHAR)) <> '' \
-                LIMIT 500\
-             ) \
-             SELECT \
-               count(*)::BIGINT AS n, \
-               count(*) FILTER (WHERE {cur_pred})::BIGINT AS n_cur, \
-               count(*) FILTER (WHERE {num_pred})::BIGINT AS n_num \
-             FROM s"
-        );
-        let r = duck::query_json(&sql)?;
-        let (n, n_cur, n_num) = match r.rows.first() {
-            Some(row) if row.len() >= 3 => (
-                row[0].parse::<f64>().unwrap_or(0.0),
-                row[1].parse::<f64>().unwrap_or(0.0),
-                row[2].parse::<f64>().unwrap_or(0.0),
-            ),
-            _ => continue,
+        let Some(row) = r
+            .rows
+            .iter()
+            .find(|row| r.get(row, "col") == Some(col.as_str()))
+        else {
+            continue;
         };
+        let n = r
+            .get(row, "n")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let n_cur = r
+            .get(row, "n_cur")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let n_num = r
+            .get(row, "n_num")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
         if n < 5.0 {
             continue;
         }
@@ -72,9 +69,12 @@ pub fn detect_derived(path: &Path) -> Result<Vec<DerivedCol>> {
 
         // Name boost for money-ish columns.
         let lname = col.to_ascii_lowercase();
-        let money_name = ["revenue", "price", "cost", "amount", "sales", "assets", "income", "profit", "fee", "value"]
-            .iter()
-            .any(|k| lname.contains(k));
+        let money_name = [
+            "revenue", "price", "cost", "amount", "sales", "assets", "income", "profit", "fee",
+            "value",
+        ]
+        .iter()
+        .any(|k| lname.contains(k));
 
         let cur_thresh = if money_name { 0.75 } else { 0.90 };
         let num_thresh = if money_name { 0.85 } else { 0.92 };
@@ -157,10 +157,7 @@ pub fn enhanced_relation(path: &Path, derived: &[DerivedCol]) -> String {
     for d in derived {
         selects.push(format!("{} AS {}", d.sql_expr(), quote_ident(&d.name)));
     }
-    format!(
-        "(SELECT {} FROM {base})",
-        selects.join(", ")
-    )
+    format!("(SELECT {} FROM {base})", selects.join(", "))
 }
 
 impl DerivedCol {
@@ -239,6 +236,35 @@ fn currency_value_expr(qn: &str) -> String {
     )
 }
 
+/// One SELECT that samples up to 500 filled values per varchar column.
+fn sample_classification_sql(base: &str, cols: &[String]) -> String {
+    let cur_pred = currency_match_sql("v");
+    let num_pred = plain_numeric_match_sql("v");
+    let parts: Vec<String> = cols
+        .iter()
+        .map(|col| {
+            let qn = quote_ident(col);
+            format!(
+                "SELECT {col_lit} AS col, \
+                    count(*)::BIGINT AS n, \
+                    count(*) FILTER (WHERE {cur_pred})::BIGINT AS n_cur, \
+                    count(*) FILTER (WHERE {num_pred})::BIGINT AS n_num \
+                 FROM ( \
+                    SELECT cast({qn} AS VARCHAR) AS v FROM {base} \
+                    WHERE {qn} IS NOT NULL AND trim(cast({qn} AS VARCHAR)) <> '' \
+                    LIMIT 500 \
+                 ) s",
+                col_lit = sql_string(col),
+            )
+        })
+        .collect();
+    parts.join(" UNION ALL ")
+}
+
+fn sql_string(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 /// SQL boolean: value looks like currency (symbol/code + number, optional scale).
 fn currency_match_sql(col: &str) -> String {
     // col is already an identifier or alias like v
@@ -259,9 +285,7 @@ fn plain_numeric_match_sql(col: &str) -> String {
 }
 
 fn varchar_columns(source: &str) -> Result<Vec<String>> {
-    let sql = format!(
-        "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {source})"
-    );
+    let sql = format!("SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {source})");
     let r = duck::query_json(&sql)?;
     let mut out = Vec::new();
     for row in r.rows {
@@ -316,6 +340,65 @@ pub fn select_star_with_derived(path: &Path, derived: &[DerivedCol], limit: u64)
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn classifies_every_varchar_in_one_statement() {
+        let sql = sample_classification_sql("'data.csv'", &["revenue".into(), "note".into()]);
+        assert_eq!(sql.matches("SELECT").count(), 4); // 2 arms × (outer + sample)
+        assert!(sql.contains("UNION ALL"));
+        assert!(sql.contains("'revenue'"));
+        assert!(sql.contains("'note'"));
+        assert!(!sql.contains(';'));
+    }
+
+    #[test]
+    fn detects_currency_and_plain_numbers_from_one_sample() {
+        let path = temp_csv(
+            "derive-one-scan",
+            "id,revenue,seats\n\
+             1,\"$1,200\",\"1,000\"\n\
+             2,€3.5M,\"2,000\"\n\
+             3,$99,\"3,000\"\n\
+             4,€10,\"4,000\"\n\
+             5,$5,\"5,000\"\n",
+        );
+        if std::process::Command::new(crate::duck::duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let derived = detect_derived(&path).expect("detect");
+        let _ = std::fs::remove_file(&path);
+        let names: Vec<&str> = derived.iter().map(|c| c.name.as_str()).collect();
+        assert!(
+            names.contains(&"pv_deriv_currency"),
+            "currency from revenue, got {names:?}"
+        );
+        assert!(
+            names.contains(&"pv_deriv_currency_value"),
+            "amount from revenue, got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("seats")),
+            "plain numeric from seats, got {names:?}"
+        );
+    }
+
+    fn temp_csv(label: &str, body: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "parqview-{label}-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, body).unwrap();
+        path
+    }
 
     #[test]
     fn detects_revenue_currency_on_seed() {
