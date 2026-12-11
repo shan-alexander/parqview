@@ -24,12 +24,23 @@ enum Screen {
     Failed { message: String },
 }
 
+/// Which results grid is in front. Describe fills Profile and leaves Data alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridTab {
+    Data,
+    Profile,
+}
+
 pub struct ParqApp {
     tree: FolderTree,
     open_path: Option<PathBuf>,
     total_rows: Option<u64>,
     schema: Option<QueryResult>,
     result: Option<QueryResult>,
+    /// Describe output. A profile does not replace `result`.
+    profile: Option<QueryResult>,
+    profile_summary: String,
+    grid_tab: GridTab,
     /// Ethereal derived columns for the open data file.
     derived: Vec<DerivedCol>,
     sql: String,
@@ -62,6 +73,9 @@ impl Default for ParqApp {
             total_rows: None,
             schema: None,
             result: None,
+            profile: None,
+            profile_summary: String::new(),
+            grid_tab: GridTab::Data,
             derived: Vec::new(),
             sql: String::new(),
             screen: Screen::Idle,
@@ -158,6 +172,9 @@ impl ParqApp {
                 self.derived = derived;
                 self.sql = sql;
                 self.result = result;
+                self.profile = None;
+                self.profile_summary.clear();
+                self.grid_tab = GridTab::Data;
                 self.show_file_total = true;
                 self.keep_file_total = true;
                 self.sort.clear();
@@ -217,20 +234,29 @@ impl ParqApp {
             self.fail_now("Describe table needs a tabular file open".into());
             return;
         }
+        self.grid_tab = GridTab::Profile;
+        self.inspector = None;
         self.start_job(JobKind::Describe { path });
     }
 
     fn apply_describe(&mut self, r: QueryResult, summary: String) {
         let status = format!("✓ {summary}  ·  {} ms", r.elapsed_ms);
-        self.result = Some(r);
-        self.show_file_total = false;
-        self.sort.clear();
+        self.profile = Some(r);
+        self.profile_summary = summary;
+        self.grid_tab = GridTab::Profile;
         self.inspector = None;
         self.screen = Screen::Ready { status };
     }
 
+    fn shown_result(&self) -> Option<&QueryResult> {
+        match self.grid_tab {
+            GridTab::Data => self.result.as_ref(),
+            GridTab::Profile => self.profile.as_ref(),
+        }
+    }
+
     fn copy_results(&mut self, ctx: &egui::Context) {
-        let Some(r) = &self.result else {
+        let Some(r) = self.shown_result() else {
             self.note_failed("no results to copy".into());
             return;
         };
@@ -610,34 +636,64 @@ impl eframe::App for ParqApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    theme::section_label(ui, "Results");
-                    if let Some(r) = &self.result {
-                        let hint_str = results_summary(
-                            r.columns.len(),
-                            r.rows.len(),
-                            self.show_file_total.then_some(self.total_rows).flatten(),
-                        );
-                        ui.label(
-                            egui::RichText::new(hint_str)
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                        )
-                        .on_hover_text(format!("Executed SQL:\n{}", r.sql));
+                    let previous = self.grid_tab;
+                    ui.selectable_value(&mut self.grid_tab, GridTab::Data, "Data");
+                    ui.selectable_value(&mut self.grid_tab, GridTab::Profile, "Profile");
+                    if self.grid_tab != previous {
+                        self.inspector = None;
                     }
+                    match self.grid_tab {
+                        GridTab::Data => {
+                            if let Some(r) = &self.result {
+                                let hint_str = results_summary(
+                                    r.columns.len(),
+                                    r.rows.len(),
+                                    self.show_file_total.then_some(self.total_rows).flatten(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(hint_str)
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .on_hover_text(format!("Executed SQL:\n{}", r.sql));
+                            }
+                        }
+                        GridTab::Profile => {
+                            if let Some(r) = &self.profile {
+                                let hint_str =
+                                    results_summary(r.columns.len(), r.rows.len(), None);
+                                ui.label(
+                                    egui::RichText::new(hint_str)
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .on_hover_text(self.profile_summary.clone());
+                            }
+                        }
+                    }
+                    let refresh_tip = match self.grid_tab {
+                        GridTab::Data => "Re-preview open file",
+                        GridTab::Profile => "Describe the open file again",
+                    };
                     if ui
                         .small_button("Refresh")
-                        .on_hover_text("Re-preview open file")
+                        .on_hover_text(refresh_tip)
                         .clicked()
                     {
-                        if let Some(p) = self.open_path.clone() {
-                            if FolderTree::is_tabular(&p) {
-                                self.open_data_file(p);
+                        match self.grid_tab {
+                            GridTab::Data => {
+                                if let Some(p) = self.open_path.clone() {
+                                    if FolderTree::is_tabular(&p) {
+                                        self.open_data_file(p);
+                                    }
+                                }
                             }
+                            GridTab::Profile => self.run_describe(),
                         }
                     }
                     if ui
                         .small_button("Copy")
-                        .on_hover_text("Copy results as TSV to clipboard")
+                        .on_hover_text("Copy this grid as TSV")
                         .clicked()
                     {
                         self.copy_results(ctx);
@@ -645,7 +701,13 @@ impl eframe::App for ParqApp {
                 });
                 ui.add_space(6.0);
 
-                let Some(result) = self.result.as_ref() else {
+                let tab = self.grid_tab;
+                let shown = if tab == GridTab::Data {
+                    self.result.as_ref()
+                } else {
+                    self.profile.as_ref()
+                };
+                let Some(result) = shown else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(40.0);
                         if let Screen::Loading { label } = &self.screen {
@@ -656,6 +718,19 @@ impl eframe::App for ParqApp {
                                     .size(16.0)
                                     .color(theme::ACCENT),
                             );
+                        } else if tab == GridTab::Profile {
+                            ui.label(
+                                egui::RichText::new("No profile yet")
+                                    .size(16.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Describe table profiles the open file. The data grid stays on the Data tab.",
+                                )
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                            );
                         } else {
                             ui.label(
                                 egui::RichText::new("No results yet")
@@ -664,7 +739,7 @@ impl eframe::App for ParqApp {
                             );
                             ui.label(
                                 egui::RichText::new(
-                                    "Pick a data file, or write SQL and Run · Describe table for profiles",
+                                    "Pick a data file, or write SQL and Run · Describe table fills the Profile tab",
                                 )
                                 .small()
                                 .color(theme::TEXT_MUTED),
@@ -690,10 +765,16 @@ impl eframe::App for ParqApp {
                 let col_w = 140.0_f32;
                 let index_w = 52.0_f32;
                 let table_w = index_w + (cols.len() as f32) * col_w;
+                let sortable = tab == GridTab::Data;
+                let scroll_id = if sortable {
+                    "results_hscroll"
+                } else {
+                    "profile_hscroll"
+                };
 
                 // Independent horizontal scroll for wide results.
                 egui::ScrollArea::horizontal()
-                    .id_salt("results_hscroll")
+                    .id_salt(scroll_id)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_min_width(table_w.max(ui.available_width()));
@@ -723,6 +804,15 @@ impl eframe::App for ParqApp {
                                 });
                                 for c in cols {
                                     header.col(|ui| {
+                                        if !sortable {
+                                            ui.label(
+                                                egui::RichText::new(c.as_str())
+                                                    .strong()
+                                                    .small()
+                                                    .color(theme::ACCENT),
+                                            );
+                                            return;
+                                        }
                                         let label = format!("{c}{}", sort_mark(&self.sort, c));
                                         if ui
                                             .add(
@@ -1491,6 +1581,55 @@ mod tests {
             next_sort(&[key("revenue", false)], "name", false),
             vec![key("name", false)]
         );
+    }
+
+    fn tiny_result(column: &str, text: &str) -> QueryResult {
+        QueryResult {
+            columns: vec![column.into()],
+            types: vec!["VARCHAR".into()],
+            rows: vec![vec![Cell::Text(text.into())]],
+            row_count_hint: Some(1),
+            elapsed_ms: 1,
+            sql: format!("SELECT {column}"),
+        }
+    }
+
+    #[test]
+    fn describe_keeps_the_data_grid() {
+        let mut app = ParqApp::default();
+        app.result = Some(tiny_result("revenue", "10"));
+        app.sort = vec![key("revenue", true)];
+        app.show_file_total = true;
+        app.sql = "SELECT * FROM data LIMIT 100".into();
+
+        app.apply_describe(
+            tiny_result("column_name", "revenue"),
+            "describe · 4 rows".into(),
+        );
+
+        assert_eq!(app.grid_tab, GridTab::Profile);
+        assert_eq!(
+            app.profile.as_ref().map(|r| r.columns.clone()),
+            Some(vec!["column_name".to_string()])
+        );
+        let data = app.result.as_ref().expect("preview stays");
+        assert_eq!(data.columns, vec!["revenue".to_string()]);
+        assert_eq!(app.sort, vec![key("revenue", true)]);
+        assert!(app.show_file_total);
+        assert_eq!(app.sql, "SELECT * FROM data LIMIT 100");
+
+        app.apply_open(OpenOutcome::Loaded(Box::new(LoadedFile {
+            path: PathBuf::from("other.parquet"),
+            total_rows: Some(1),
+            schema: None,
+            derived: Vec::new(),
+            sql: "SELECT 1".into(),
+            result: Some(tiny_result("n", "1")),
+            status: "opened".into(),
+            error: None,
+        })));
+        assert!(app.profile.is_none(), "a new file drops the old profile");
+        assert_eq!(app.grid_tab, GridTab::Data);
     }
 
     #[test]
