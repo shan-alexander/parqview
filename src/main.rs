@@ -14,6 +14,7 @@ mod app;
 mod derive;
 mod describe;
 mod duck;
+mod jobs;
 mod theme;
 mod tree;
 

@@ -6,8 +6,8 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 use crate::derive::{self, DerivedCol};
-use crate::describe;
 use crate::duck::{self, QueryResult};
+use crate::jobs::{self, OpenOutcome};
 use crate::theme;
 use crate::tree::{FolderTree, TreeAction};
 
@@ -104,86 +104,33 @@ impl ParqApp {
     }
 
     fn open_data_file(&mut self, path: PathBuf) {
-        self.error = None;
-        if !path.exists() {
-            self.error = Some(format!("not found: {}", path.display()));
-            return;
-        }
-        if !FolderTree::is_tabular(&path) {
-            self.error = Some(format!(
-                "unsupported type (want parquet/csv/json/jsonl): {}",
-                path.display()
-            ));
-            return;
-        }
+        self.apply_open(jobs::open_file(path, self.preview_limit));
+    }
 
-        self.open_path = Some(path.clone());
-        self.tree.selected = Some(path.clone());
-
-        // Detect ethereal derives (currency / string-numeric).
-        self.derived = describe::detect_derived_for(&path).unwrap_or_default();
-        self.sql = derive::select_star_with_derived(&path, &self.derived, self.preview_limit);
-
-        match duck::count_file(&path) {
-            Ok(n) => self.total_rows = Some(n),
-            Err(e) => {
-                self.total_rows = None;
-                self.error = Some(format!("count: {e:#}"));
+    fn apply_open(&mut self, outcome: OpenOutcome) {
+        match outcome {
+            OpenOutcome::Rejected { message } => {
+                self.error = Some(message);
             }
-        }
-
-        // Schema of relation (includes derived col types when present).
-        let schema_res = if self.derived.is_empty() {
-            duck::describe_file(&path)
-        } else {
-            let schema_sql = format!(
-                "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {})",
-                derive::enhanced_relation(&path, &self.derived)
-            );
-            duck::query_json(&schema_sql)
-        };
-        match schema_res {
-            Ok(s) => self.schema = Some(s),
-            Err(e) => {
-                self.schema = None;
-                self.error = Some(format!("schema: {e:#}"));
-            }
-        }
-
-        let query_res = if self.derived.is_empty() {
-            duck::preview_file(&path, self.preview_limit)
-        } else {
-            duck::query_json(&self.sql)
-        };
-        match query_res {
-            Ok(r) => {
-                let kind = if FolderTree::is_jsonl(&path) {
-                    "jsonl"
-                } else {
-                    path.extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("data")
-                };
-                let deriv = if self.derived.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ·  +{} derived", self.derived.len())
-                };
-                self.status = format!(
-                    "● {} ({kind})  ·  {} cols  ·  {} shown{}{deriv}  ·  {} ms",
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-                    r.columns.len(),
-                    r.rows.len(),
-                    self.total_rows
-                        .map(|n| format!(" / {n}"))
-                        .unwrap_or_default(),
-                    r.elapsed_ms
-                );
-                self.result = Some(r);
-            }
-            Err(e) => {
-                self.result = None;
-                self.error = Some(format!("preview: {e:#}"));
+            OpenOutcome::Loaded {
+                path,
+                total_rows,
+                schema,
+                derived,
+                sql,
+                result,
+                status,
+                error,
+            } => {
+                self.open_path = Some(path.clone());
+                self.tree.selected = Some(path);
+                self.total_rows = total_rows;
+                self.schema = schema;
+                self.derived = derived;
+                self.sql = sql;
+                self.result = result;
+                self.status = status;
+                self.error = error;
             }
         }
     }
@@ -195,18 +142,20 @@ impl ParqApp {
             self.error = Some("SQL is empty".into());
             return;
         }
-        match duck::query_json(sql) {
-            Ok(r) => {
-                self.status = format!(
-                    "✓ query  ·  {} cols  ·  {} rows  ·  {} ms",
-                    r.columns.len(),
-                    r.rows.len(),
-                    r.elapsed_ms
-                );
-                self.result = Some(r);
-            }
-            Err(e) => self.error = Some(format!("{e:#}")),
+        match jobs::run_sql(sql) {
+            Ok(r) => self.apply_query(r),
+            Err(message) => self.error = Some(message),
         }
+    }
+
+    fn apply_query(&mut self, r: QueryResult) {
+        self.status = format!(
+            "✓ query  ·  {} cols  ·  {} rows  ·  {} ms",
+            r.columns.len(),
+            r.rows.len(),
+            r.elapsed_ms
+        );
+        self.result = Some(r);
     }
 
     fn run_describe(&mut self) {
@@ -220,14 +169,15 @@ impl ParqApp {
             return;
         }
         self.status = "running intelligent describe…".into();
-        match describe::describe_table(&path) {
-            Ok((r, summary)) => {
-                self.status = format!("✓ {summary}  ·  {} ms", r.elapsed_ms);
-                // Put the describe SQL-ish note into status; results show profile.
-                self.result = Some(r);
-            }
-            Err(e) => self.error = Some(format!("describe: {e:#}")),
+        match jobs::run_describe(&path) {
+            Ok((r, summary)) => self.apply_describe(r, summary),
+            Err(message) => self.error = Some(message),
         }
+    }
+
+    fn apply_describe(&mut self, r: QueryResult, summary: String) {
+        self.status = format!("✓ {summary}  ·  {} ms", r.elapsed_ms);
+        self.result = Some(r);
     }
 
     fn copy_results(&mut self, ctx: &egui::Context) {
@@ -443,9 +393,7 @@ impl eframe::App for ParqApp {
                     if let Some(path) = &self.open_path {
                         ui.label(
                             egui::RichText::new(
-                                path.file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("file"),
+                                path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
                             )
                             .monospace()
                             .color(theme::TEXT),
@@ -471,7 +419,8 @@ impl eframe::App for ParqApp {
                                     if row.len() >= 2 {
                                         let col_name = &row[0];
                                         let col_type = &row[1];
-                                        let derived_col = self.derived.iter().find(|d| d.name == *col_name);
+                                        let derived_col =
+                                            self.derived.iter().find(|d| d.name == *col_name);
 
                                         ui.horizontal(|ui| {
                                             let lbl = ui.label(
@@ -480,7 +429,8 @@ impl eframe::App for ParqApp {
                                                     .color(theme::TEXT),
                                             );
                                             if let Some(d) = derived_col {
-                                                let num_badge = if d.is_numeric() { " [num]" } else { "" };
+                                                let num_badge =
+                                                    if d.is_numeric() { " [num]" } else { "" };
                                                 lbl.on_hover_text(format!(
                                                     "{}{}\nType: {}\nNote: {}",
                                                     d.name,
