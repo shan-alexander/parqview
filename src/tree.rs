@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -249,11 +250,18 @@ impl FolderTree {
         ui.add_space(4.0);
         ui.separator();
 
+        self.ensure_listed(&root);
+        let total = self.row_count(&root);
+        let row_h = ui.spacing().interact_size.y;
         egui::ScrollArea::both()
             .id_salt("folder_tree_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                action = self.draw_dir(ui, &root, 0);
+            .show_rows(ui, row_h, total, |ui, range| {
+                for row in self.rows_in(&root, range) {
+                    if let Some(a) = self.draw_row(ui, &row) {
+                        action = Some(a);
+                    }
+                }
             });
 
         if let Some(err) = &self.error {
@@ -262,106 +270,193 @@ impl FolderTree {
         action
     }
 
-    fn draw_dir(&mut self, ui: &mut egui::Ui, dir: &Path, depth: u32) -> Option<TreeAction> {
-        let mut action = None;
-        let entries: Vec<DirEntry> = self.list_dir(dir).to_vec();
-        let total_entries = entries.len();
-        let max_render = 300;
-        let (render_entries, truncated) = if total_entries > max_render {
-            (&entries[..max_render], total_entries - max_render)
-        } else {
-            (&entries[..], 0)
-        };
+    /// List `dir` and every expanded descendant. Drawing only paints a window of these rows.
+    fn ensure_listed(&mut self, dir: &Path) {
+        let children: Vec<PathBuf> = self
+            .list_dir(dir)
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.path.clone())
+            .collect();
+        for child in children {
+            if self.expanded.contains(&child) {
+                self.ensure_listed(&child);
+            }
+        }
+    }
 
-        for ent in render_entries {
-            let indent = (depth as f32) * 14.0;
-            if ent.is_dir {
-                let is_open = self.expanded.contains(&ent.path);
-                ui.horizontal(|ui| {
-                    ui.add_space(indent);
-                    let icon = if is_open { "▾" } else { "▸" };
-                    let label = format!("{icon} 📁 {}", ent.name);
-                    let resp =
-                        ui.selectable_label(false, egui::RichText::new(label).color(theme::TEXT));
-                    if resp.clicked() {
-                        if is_open {
-                            self.expanded.remove(&ent.path);
-                        } else {
-                            self.expanded.insert(ent.path.clone());
-                        }
+    fn row_count(&self, dir: &Path) -> usize {
+        let Some(entries) = self.cache.get(dir) else {
+            return 0;
+        };
+        let mut n = entries.len();
+        for entry in entries {
+            if entry.is_dir && self.expanded.contains(&entry.path) {
+                n += self.row_count(&entry.path);
+            }
+        }
+        n
+    }
+
+    /// Rows in `range`, in the same order the tree paints them.
+    fn rows_in(&self, dir: &Path, range: Range<usize>) -> Vec<TreeRow> {
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        self.collect_rows(dir, 0, &range, &mut cursor, &mut out);
+        out
+    }
+
+    fn collect_rows(
+        &self,
+        dir: &Path,
+        depth: u32,
+        range: &Range<usize>,
+        cursor: &mut usize,
+        out: &mut Vec<TreeRow>,
+    ) {
+        let n = self
+            .cache
+            .get(dir)
+            .map(|entries| entries.len())
+            .unwrap_or(0);
+        let mut i = 0;
+        while i < n && *cursor < range.end {
+            if *cursor < range.start {
+                let (next_i, next_cursor, expand) = self.skip_above(dir, i, *cursor, range.start);
+                i = next_i;
+                *cursor = next_cursor;
+                if let Some(path) = expand {
+                    *cursor += 1;
+                    i += 1;
+                    self.collect_rows(&path, depth + 1, range, cursor, out);
+                }
+                continue;
+            }
+            let Some(row) = self.row_at(dir, i, depth) else {
+                break;
+            };
+            let expanded = row.is_dir && self.expanded.contains(&row.path);
+            let child = row.path.clone();
+            out.push(row);
+            *cursor += 1;
+            i += 1;
+            if expanded {
+                self.collect_rows(&child, depth + 1, range, cursor, out);
+            }
+        }
+    }
+
+    /// Advance through rows strictly above `start`. An expanded directory is returned
+    /// instead of skipped, because its children may fall inside the window.
+    fn skip_above(
+        &self,
+        dir: &Path,
+        mut i: usize,
+        mut cursor: usize,
+        start: usize,
+    ) -> (usize, usize, Option<PathBuf>) {
+        let Some(entries) = self.cache.get(dir) else {
+            return (i, cursor, None);
+        };
+        while i < entries.len() && cursor < start {
+            let entry = &entries[i];
+            if entry.is_dir && self.expanded.contains(&entry.path) {
+                return (i, cursor, Some(entry.path.clone()));
+            }
+            i += 1;
+            cursor += 1;
+        }
+        (i, cursor, None)
+    }
+
+    fn row_at(&self, dir: &Path, index: usize, depth: u32) -> Option<TreeRow> {
+        let entry = self.cache.get(dir)?.get(index)?;
+        Some(TreeRow {
+            depth,
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+            is_dir: entry.is_dir,
+        })
+    }
+
+    fn draw_row(&mut self, ui: &mut egui::Ui, row: &TreeRow) -> Option<TreeAction> {
+        let mut action = None;
+        let indent = (row.depth as f32) * 14.0;
+        if row.is_dir {
+            let is_open = self.expanded.contains(&row.path);
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                let icon = if is_open { "▾" } else { "▸" };
+                let label = format!("{icon} 📁 {}", row.name);
+                let resp =
+                    ui.selectable_label(false, egui::RichText::new(label).color(theme::TEXT));
+                if resp.clicked() {
+                    if is_open {
+                        self.expanded.remove(&row.path);
+                    } else {
+                        self.expanded.insert(row.path.clone());
                     }
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Open folder as dataset").clicked() {
+                        self.selected = Some(row.path.clone());
+                        action = Some(TreeAction::OpenData(row.path.clone()));
+                        ui.close_menu();
+                    }
+                });
+            });
+        } else {
+            let selected = self.selected.as_ref() == Some(&row.path);
+            let is_sql = Self::is_sql(&row.path);
+            let icon = file_icon(&row.path);
+            ui.horizontal(|ui| {
+                ui.add_space(indent + 4.0);
+                let color = if selected {
+                    theme::ACCENT
+                } else if is_sql {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::TEXT
+                };
+                let text = egui::RichText::new(format!("{icon} {}", row.name)).color(color);
+                let resp = ui.selectable_label(selected, text);
+
+                // SQL: left-click selects; right-click loads it into the editor.
+                if is_sql {
                     resp.context_menu(|ui| {
-                        if ui.button("Open folder as dataset").clicked() {
-                            self.selected = Some(ent.path.clone());
-                            action = Some(TreeAction::OpenData(ent.path.clone()));
+                        if ui.button("Load SQL into editor").clicked() {
+                            self.selected = Some(row.path.clone());
+                            action = Some(TreeAction::LoadSql(row.path.clone()));
                             ui.close_menu();
                         }
                     });
-                });
-                if self.expanded.contains(&ent.path) {
-                    if let Some(a) = self.draw_dir(ui, &ent.path, depth + 1) {
-                        action = Some(a);
+                    if resp.clicked() {
+                        self.selected = Some(row.path.clone());
                     }
+                } else {
+                    if resp.clicked() || resp.double_clicked() {
+                        self.selected = Some(row.path.clone());
+                        action = Some(TreeAction::OpenData(row.path.clone()));
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Open").clicked() {
+                            self.selected = Some(row.path.clone());
+                            action = Some(TreeAction::OpenData(row.path.clone()));
+                            ui.close_menu();
+                        }
+                    });
                 }
-            } else {
-                let selected = self.selected.as_ref() == Some(&ent.path);
-                let is_sql = Self::is_sql(&ent.path);
-                let icon = file_icon(&ent.path);
-                ui.horizontal(|ui| {
-                    ui.add_space(indent + 4.0);
-                    let color = if selected {
-                        theme::ACCENT
-                    } else if is_sql {
-                        theme::TEXT_MUTED
-                    } else {
-                        theme::TEXT
-                    };
-                    let text = egui::RichText::new(format!("{icon} {}", ent.name)).color(color);
-                    let resp = ui.selectable_label(selected, text);
-
-                    // SQL: left-click does nothing useful; right-click menu to load.
-                    if is_sql {
-                        resp.context_menu(|ui| {
-                            if ui.button("Load SQL into editor").clicked() {
-                                self.selected = Some(ent.path.clone());
-                                action = Some(TreeAction::LoadSql(ent.path.clone()));
-                                ui.close_menu();
-                            }
-                        });
-                        // Optional: select highlight without loading
-                        if resp.clicked() {
-                            self.selected = Some(ent.path.clone());
-                        }
-                    } else {
-                        if resp.clicked() || resp.double_clicked() {
-                            self.selected = Some(ent.path.clone());
-                            action = Some(TreeAction::OpenData(ent.path.clone()));
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("Open").clicked() {
-                                self.selected = Some(ent.path.clone());
-                                action = Some(TreeAction::OpenData(ent.path.clone()));
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                });
-            }
-        }
-        if truncated > 0 {
-            let indent = (depth as f32) * 14.0;
-            ui.horizontal(|ui| {
-                ui.add_space(indent + 4.0);
-                ui.label(
-                    egui::RichText::new(format!("… and {truncated} more entries"))
-                        .small()
-                        .italics()
-                        .color(theme::TEXT_MUTED),
-                );
             });
         }
         action
     }
+}
+
+struct TreeRow {
+    depth: u32,
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
 }
 
 fn file_icon(path: &Path) -> &'static str {
@@ -378,5 +473,77 @@ fn file_icon(path: &Path) -> &'static str {
         "jsonl" | "ndjson" => "☰",
         "sql" => "Σ",
         _ => "·",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_workspace() -> TempDir {
+        let path = std::env::temp_dir().join(format!(
+            "parqview-tree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    #[test]
+    fn large_directory_keeps_every_row_addressable() {
+        let dir = temp_workspace();
+        std::fs::write(dir.0.join(".secret.csv"), "hidden\n").unwrap();
+        std::fs::create_dir(dir.0.join("nested")).unwrap();
+        std::fs::write(dir.0.join("nested").join("inside.csv"), "id\n").unwrap();
+        for i in 0..350 {
+            std::fs::write(dir.0.join(format!("f{i:03}.csv")), "id\n").unwrap();
+        }
+
+        let mut tree = FolderTree::default();
+        tree.set_root(dir.0.clone());
+        tree.ensure_listed(&dir.0);
+        assert_eq!(
+            tree.row_count(&dir.0),
+            351,
+            "dir plus 350 files, hidden skipped"
+        );
+
+        let all = tree.rows_in(&dir.0, 0..351);
+        assert_eq!(all.len(), 351);
+        assert_eq!(all[0].name, "nested");
+        assert!(all[0].is_dir);
+        assert_eq!(all[0].depth, 0);
+        assert_eq!(all[300].name, "f299.csv");
+        assert_eq!(all[350].name, "f349.csv");
+
+        let past_old_cap = tree.rows_in(&dir.0, 300..351);
+        assert_eq!(past_old_cap.len(), 51);
+        assert_eq!(past_old_cap[0].name, "f299.csv");
+        assert_eq!(past_old_cap[50].name, "f349.csv");
+        assert!(tree.rows_in(&dir.0, 351..400).is_empty());
+
+        let nested = dir.0.join("nested");
+        tree.expanded.insert(nested);
+        tree.ensure_listed(&dir.0);
+        assert_eq!(tree.row_count(&dir.0), 352);
+        let window = tree.rows_in(&dir.0, 0..3);
+        assert_eq!(window[0].name, "nested");
+        assert_eq!(window[1].name, "inside.csv");
+        assert_eq!(window[1].depth, 1);
+        assert_eq!(window[2].name, "f000.csv");
+        let tail = tree.rows_in(&dir.0, 351..352);
+        assert_eq!(tail[0].name, "f349.csv");
+        assert_eq!(tail[0].depth, 0);
     }
 }
