@@ -1,5 +1,6 @@
 //! Main egui application — folder tree + schema + results + SQL, independent scrolls.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -704,7 +705,7 @@ impl eframe::App for ParqApp {
                                     let r = row.index();
                                     for (col_i, cell) in rows[r].iter().enumerate() {
                                         row.col(|ui| {
-                                            let (display, color, hover) = cell_face(cell);
+                                            let (display, color) = cell_face(cell);
                                             let label = egui::Label::new(
                                                 egui::RichText::new(display)
                                                     .color(color)
@@ -722,7 +723,12 @@ impl eframe::App for ParqApp {
                                             } else {
                                                 ui.add(label)
                                             };
-                                            response.on_hover_text(hover);
+                                            response.on_hover_ui(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(cell_hover(cell))
+                                                        .monospace(),
+                                                );
+                                            });
                                         });
                                     }
                                 });
@@ -732,16 +738,25 @@ impl eframe::App for ParqApp {
     }
 }
 
-/// Shown text, color, and hover for one grid cell.
-fn cell_face(cell: &Cell) -> (String, egui::Color32, String) {
+/// Shown text and color for one grid cell. Hover text is built separately.
+fn cell_face(cell: &Cell) -> (String, egui::Color32) {
     match cell {
-        Cell::Null => ("null".to_string(), theme::TEXT_MUTED, "null".to_string()),
+        Cell::Null => ("null".to_string(), theme::TEXT_MUTED),
         Cell::Bool(b) => {
             let s = if *b { "true" } else { "false" }.to_string();
-            (s.clone(), theme::TEXT, s)
+            (s, theme::TEXT)
         }
-        Cell::Text(s) if s.is_empty() => ("∅".to_string(), theme::TEXT_MUTED, String::new()),
-        Cell::Text(s) | Cell::Number(s) => (preview_line(s), theme::TEXT, s.clone()),
+        Cell::Text(s) if s.is_empty() => ("∅".to_string(), theme::TEXT_MUTED),
+        Cell::Text(s) | Cell::Number(s) => (preview_line(s), theme::TEXT),
+    }
+}
+
+fn cell_hover(cell: &Cell) -> Cow<'_, str> {
+    match cell {
+        Cell::Null => Cow::Borrowed("null"),
+        Cell::Bool(true) => Cow::Borrowed("true"),
+        Cell::Bool(false) => Cow::Borrowed("false"),
+        Cell::Number(s) | Cell::Text(s) => duck::pretty_json_text(s),
     }
 }
 

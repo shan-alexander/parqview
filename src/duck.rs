@@ -239,8 +239,8 @@ fn json_cell(v: &Value) -> Cell {
         Value::Null => Cell::Null,
         Value::Bool(b) => Cell::Bool(*b),
         Value::Number(n) => Cell::Number(n.to_string()),
-        Value::String(s) => Cell::Text(pretty_cell(s)),
-        other => Cell::Text(pretty_cell(&other.to_string())),
+        Value::String(s) => Cell::Text(s.clone()),
+        other => Cell::Text(other.to_string()),
     }
 }
 
@@ -274,17 +274,23 @@ fn infer_types(columns: &[String], rows: &[Vec<Cell>]) -> Vec<String> {
         .collect()
 }
 
-/// Pretty-print JSON object/array strings; leave other cells unchanged.
-fn pretty_cell(s: &str) -> String {
+/// Pretty-print a JSON object or array. Other text is returned unchanged.
+///
+/// Called when a cell is inspected, not while rows are parsed.
+pub(crate) fn pretty_json_text(s: &str) -> std::borrow::Cow<'_, str> {
     let t = s.trim();
-    if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+    let looks_json =
+        (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'));
+    if looks_json {
         if let Ok(v) = serde_json::from_str::<Value>(t) {
-            if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-                return pretty;
+            if matches!(v, Value::Object(_) | Value::Array(_)) {
+                if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                    return std::borrow::Cow::Owned(pretty);
+                }
             }
         }
     }
-    s.to_string()
+    std::borrow::Cow::Borrowed(s)
 }
 
 pub fn preview_file(path: &Path, limit: u64) -> Result<QueryResult> {
@@ -584,6 +590,34 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(out.stdout.len() > 100_000, "len {}", out.stdout.len());
+    }
+
+    #[test]
+    fn json_text_stays_compact_until_pretty_is_asked() {
+        let val: Value =
+            serde_json::from_str(r#"[{"doc":"{\"b\":1,\"a\":2}","plain":"hi"}]"#).unwrap();
+        let Value::Array(arr) = val else {
+            panic!("expected array");
+        };
+        let (_, rows) = columns_and_rows(&arr).unwrap();
+        let Cell::Text(doc) = &rows[0][0] else {
+            panic!("{:?}", rows[0][0]);
+        };
+        assert!(!doc.contains('\n'), "{doc}");
+        let pretty = pretty_json_text(doc);
+        assert!(pretty.contains('\n'), "{pretty}");
+        assert!(pretty.find("\"b\"").unwrap() < pretty.find("\"a\"").unwrap());
+        assert_eq!(pretty_json_text("hi"), "hi");
+
+        let nested: Value = serde_json::from_str(r#"[{"doc":{"b":1,"a":2}}]"#).unwrap();
+        let Value::Array(arr) = nested else {
+            panic!("expected array");
+        };
+        let (_, rows) = columns_and_rows(&arr).unwrap();
+        let Cell::Text(doc) = &rows[0][0] else {
+            panic!("{:?}", rows[0][0]);
+        };
+        assert!(!doc.contains('\n'), "{doc}");
     }
 
     #[test]
