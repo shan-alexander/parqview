@@ -34,6 +34,8 @@ pub struct FolderTree {
     cache: HashMap<PathBuf, Vec<DirEntry>>,
     pub selected: Option<PathBuf>,
     pub error: Option<String>,
+    /// Case-insensitive substring. Blank shows every entry.
+    filter: String,
 }
 
 pub fn path_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
@@ -250,6 +252,25 @@ impl FolderTree {
         ui.add_space(4.0);
         ui.separator();
 
+        ui.horizontal(|ui| {
+            let width = if self.filter.trim().is_empty() {
+                ui.available_width()
+            } else {
+                (ui.available_width() - 28.0).max(40.0)
+            };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Filter names")
+                    .desired_width(width),
+            );
+            if !self.filter.is_empty()
+                && ui.small_button("×").on_hover_text("Clear filter").clicked()
+            {
+                self.filter.clear();
+            }
+        });
+        ui.add_space(4.0);
+
         self.ensure_listed(&root);
         let total = self.row_count(&root);
         let row_h = ui.spacing().interact_size.y;
@@ -285,7 +306,14 @@ impl FolderTree {
         }
     }
 
+    fn filtering(&self) -> bool {
+        !self.filter.trim().is_empty()
+    }
+
     fn row_count(&self, dir: &Path) -> usize {
+        if self.filtering() {
+            return self.count_filtered(dir);
+        }
         let Some(entries) = self.cache.get(dir) else {
             return 0;
         };
@@ -298,12 +326,117 @@ impl FolderTree {
         n
     }
 
+    fn count_filtered(&self, dir: &Path) -> usize {
+        let plan = self.filtered_plan(dir);
+        let mut n = 0;
+        for (show, child) in plan {
+            if show {
+                n += 1;
+            }
+            if let Some(path) = child {
+                n += self.count_filtered(&path);
+            }
+        }
+        n
+    }
+
     /// Rows in `range`, in the same order the tree paints them.
     fn rows_in(&self, dir: &Path, range: Range<usize>) -> Vec<TreeRow> {
         let mut out = Vec::new();
         let mut cursor = 0;
-        self.collect_rows(dir, 0, &range, &mut cursor, &mut out);
+        if self.filtering() {
+            self.collect_filtered(dir, 0, &range, &mut cursor, &mut out);
+        } else {
+            self.collect_rows(dir, 0, &range, &mut cursor, &mut out);
+        }
         out
+    }
+
+    /// `(show this row, expanded child to walk)`.
+    ///
+    /// A directory that does not match stays visible when it is expanded and a
+    /// descendant matches, so the path to that file does not disappear.
+    fn filtered_plan(&self, dir: &Path) -> Vec<(bool, Option<PathBuf>)> {
+        let needle = self.filter.trim().to_string();
+        let n = self
+            .cache
+            .get(dir)
+            .map(|entries| entries.len())
+            .unwrap_or(0);
+        let mut plan = Vec::with_capacity(n);
+        for i in 0..n {
+            let (name_hit, expanded, path) = {
+                let entry = &self.cache.get(dir).expect("listed dir")[i];
+                (
+                    contains_ignore_ascii_case(&entry.name, &needle),
+                    entry.is_dir && self.expanded.contains(&entry.path),
+                    entry.is_dir.then(|| entry.path.clone()),
+                )
+            };
+            let show = name_hit
+                || expanded
+                    && path
+                        .as_ref()
+                        .is_some_and(|p| self.has_visible_descendant(p));
+            let child = expanded.then_some(path).flatten();
+            plan.push((show, child));
+        }
+        plan
+    }
+
+    fn has_visible_descendant(&self, dir: &Path) -> bool {
+        let needle = self.filter.trim().to_string();
+        let n = self
+            .cache
+            .get(dir)
+            .map(|entries| entries.len())
+            .unwrap_or(0);
+        for i in 0..n {
+            let (hit, child) = {
+                let entry = &self.cache.get(dir).expect("listed dir")[i];
+                let hit = contains_ignore_ascii_case(&entry.name, &needle);
+                let child = if !hit && entry.is_dir && self.expanded.contains(&entry.path) {
+                    Some(entry.path.clone())
+                } else {
+                    None
+                };
+                (hit, child)
+            };
+            if hit
+                || child
+                    .as_ref()
+                    .is_some_and(|path| self.has_visible_descendant(path))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_filtered(
+        &self,
+        dir: &Path,
+        depth: u32,
+        range: &Range<usize>,
+        cursor: &mut usize,
+        out: &mut Vec<TreeRow>,
+    ) {
+        for (index, (show, child)) in self.filtered_plan(dir).into_iter().enumerate() {
+            if *cursor >= range.end {
+                return;
+            }
+            if show {
+                if *cursor >= range.start {
+                    if let Some(row) = self.row_at(dir, index, depth) {
+                        out.push(row);
+                    }
+                }
+                *cursor += 1;
+            }
+            if let Some(path) = child {
+                self.collect_filtered(&path, depth + 1, range, cursor, out);
+            }
+        }
     }
 
     fn collect_rows(
@@ -459,6 +592,20 @@ struct TreeRow {
     is_dir: bool,
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn file_icon(path: &Path) -> &'static str {
     match path
         .extension()
@@ -545,5 +692,43 @@ mod tests {
         let tail = tree.rows_in(&dir.0, 351..352);
         assert_eq!(tail[0].name, "f349.csv");
         assert_eq!(tail[0].depth, 0);
+    }
+
+    #[test]
+    fn filter_keeps_matches_and_expanded_parents() {
+        let dir = temp_workspace();
+        std::fs::write(dir.0.join("alpha.csv"), "id\n").unwrap();
+        std::fs::write(dir.0.join("beta.csv"), "id\n").unwrap();
+        std::fs::create_dir(dir.0.join("nested")).unwrap();
+        std::fs::write(dir.0.join("nested").join("inside.csv"), "id\n").unwrap();
+
+        let mut tree = FolderTree::default();
+        tree.set_root(dir.0.clone());
+        tree.ensure_listed(&dir.0);
+
+        tree.filter = "BETA".into();
+        let rows = tree.rows_in(&dir.0, 0..10);
+        assert_eq!(tree.row_count(&dir.0), 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "beta.csv");
+
+        tree.filter = "inside".into();
+        assert_eq!(
+            tree.row_count(&dir.0),
+            0,
+            "collapsed parent hides the match"
+        );
+
+        tree.expanded.insert(dir.0.join("nested"));
+        tree.ensure_listed(&dir.0);
+        let rows = tree.rows_in(&dir.0, 0..10);
+        assert_eq!(tree.row_count(&dir.0), 2);
+        assert_eq!(rows[0].name, "nested");
+        assert!(rows[0].is_dir);
+        assert_eq!(rows[1].name, "inside.csv");
+        assert_eq!(rows[1].depth, 1);
+
+        tree.filter = "   ".into();
+        assert_eq!(tree.row_count(&dir.0), 4);
     }
 }
