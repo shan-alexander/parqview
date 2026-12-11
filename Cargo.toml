@@ -6,7 +6,7 @@ description = "Native egui explorer for local Parquet, CSV, and JSON, queried wi
 license = "MIT"
 repository = "https://github.com/shan-alexander/parqview"
 readme = "README.md"
-exclude = ["ASC"]
+exclude = ["ASC", ".grok/"]
 keywords = ["parquet", "csv", "duckdb", "egui", "data-viewer"]
 categories = ["command-line-utilities", "visualization"]
 
