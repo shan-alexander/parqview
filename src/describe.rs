@@ -384,7 +384,7 @@ fn detect_grain(cols: &[ColMeta], unique_map: &[(String, u64)], n: u64) -> Vec<S
         }
         let mut score = uniq_ratio * 10.0;
         let lname = c.name.to_ascii_lowercase();
-        if lname == "id" || lname.ends_with("_id") || lname.ends_with("id") {
+        if lname == "id" || lname.ends_with("_id") {
             score += 5.0;
         }
         if lname.contains("uuid") || lname.contains("guid") {
@@ -631,6 +631,41 @@ fn quote_ident(name: &str) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn meta(name: &str) -> ColMeta {
+        ColMeta {
+            name: name.into(),
+            dtype: "VARCHAR".into(),
+            derived: false,
+        }
+    }
+
+    #[test]
+    fn grain_bonus_is_id_or_the_id_suffix() {
+        let cols = vec![meta("valid"), meta("grid"), meta("user_id")];
+        let unique = vec![
+            ("valid".into(), 8u64),
+            ("grid".into(), 8),
+            ("user_id".into(), 8),
+        ];
+        assert_eq!(
+            detect_grain(&cols, &unique, 8),
+            vec!["user_id".to_string()],
+            "valid and grid are not keys just because they end in id"
+        );
+
+        let cols = vec![meta("paid"), meta("id")];
+        let unique = vec![("paid".into(), 4u64), ("id".into(), 4)];
+        assert_eq!(detect_grain(&cols, &unique, 4), vec!["id".to_string()]);
+
+        let cols = vec![meta("valid"), meta("name")];
+        let unique = vec![("valid".into(), 4u64), ("name".into(), 1)];
+        assert_eq!(
+            detect_grain(&cols, &unique, 4),
+            vec!["valid".to_string()],
+            "a unique column is still a grain when nothing else qualifies"
+        );
+    }
 
     #[test]
     fn describe_seed_parquet() {
