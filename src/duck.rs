@@ -1,10 +1,14 @@
 //! Thin DuckDB CLI backend — uses system `duckdb` (no native lib link / no SSL UI).
+//!
+//! Each thread keeps one interactive `duckdb -json` process. `query_json` writes
+//! SQL to that process, so a view created by one call is still there for the next.
 
 use std::cell::RefCell;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -98,6 +102,19 @@ impl JobControl {
             let _ = child.kill();
         }
     }
+
+    fn park_child(&self, child: Child) {
+        let mut guard = lock_child(self);
+        if let Some(mut old) = guard.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        *guard = Some(child);
+    }
+
+    fn take_child(&self) -> Option<Child> {
+        lock_child(self).take()
+    }
 }
 
 thread_local! {
@@ -111,6 +128,27 @@ pub fn set_active_job(job: Option<(JobControl, u64)>) {
 
 fn superseded() -> anyhow::Error {
     anyhow::Error::new(Superseded)
+}
+
+/// The persistent DuckDB process exited or could not be read.
+#[derive(Debug)]
+struct SessionDied;
+
+impl std::fmt::Display for SessionDied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("duckdb session exited")
+    }
+}
+
+impl std::error::Error for SessionDied {}
+
+fn session_died() -> anyhow::Error {
+    anyhow::Error::new(SessionDied)
+}
+
+fn is_session_died(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<SessionDied>().is_some())
 }
 
 fn lock_child(ctl: &JobControl) -> std::sync::MutexGuard<'_, Option<std::process::Child>> {
@@ -138,75 +176,34 @@ pub fn check_duckdb_version() -> Result<String> {
 }
 
 /// Run SQL; expect JSON array of objects (duckdb -json).
+///
+/// Uses this thread's persistent DuckDB process. If that process has died,
+/// it is started again and the statement runs once more.
 pub fn query_json(sql: &str) -> Result<QueryResult> {
-    let start = std::time::Instant::now();
-    let mut cmd = Command::new(duckdb_bin());
-    cmd.args(["-json", "-c", sql]);
-    let out = run_duckdb(
-        cmd,
-        format!(
-            "failed to spawn duckdb ({}). Is duckdb on PATH?",
-            duckdb_bin().display()
-        ),
-    )?;
-
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-
-    if !out.status.success() {
-        let msg = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("duckdb exited {}", out.status)
-        };
-        bail!("{msg}");
+    match query_json_once(sql) {
+        Err(e) if is_session_died(&e) => {
+            drop_session();
+            query_json_once(sql)
+        }
+        other => other,
     }
+}
 
-    if stdout.is_empty() {
-        let (columns, types) = describe_sql_columns(sql);
-        return Ok(QueryResult {
-            columns,
-            types,
-            rows: vec![],
-            row_count_hint: Some(0),
-            elapsed_ms: start.elapsed().as_millis(),
-            sql: sql.to_string(),
-        });
-    }
-
-    let val: Value =
-        serde_json::from_str(&stdout).with_context(|| format!("parse duckdb JSON:\n{stdout}"))?;
-
-    let arr = match val {
-        Value::Array(a) => a,
-        other => bail!("expected JSON array from duckdb, got {other}"),
-    };
-
-    if arr.is_empty() {
-        let (columns, types) = describe_sql_columns(sql);
-        return Ok(QueryResult {
-            columns,
-            types,
-            rows: vec![],
-            row_count_hint: Some(0),
-            elapsed_ms: start.elapsed().as_millis(),
-            sql: sql.to_string(),
-        });
-    }
-
-    let (columns, rows) = columns_and_rows(&arr)?;
-    let n = rows.len() as u64;
-    let types = infer_types(&columns, &rows);
-    Ok(QueryResult {
-        columns,
-        types,
-        rows,
-        row_count_hint: Some(n),
-        elapsed_ms: start.elapsed().as_millis(),
-        sql: sql.to_string(),
+fn query_json_once(sql: &str) -> Result<QueryResult> {
+    SESSION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|session| !session.is_alive()) {
+            *guard = None;
+        }
+        if guard.is_none() {
+            *guard = Some(DuckSession::spawn()?);
+        }
+        guard.as_mut().expect("duckdb session").query_json(sql)
     })
+}
+
+fn drop_session() {
+    SESSION.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Column order follows the first object's key order (`serde_json` preserve_order).
@@ -395,20 +392,449 @@ fn is_numeric_sql_type(dtype: &str) -> bool {
         || d == "real"
 }
 
+thread_local! {
+    static SESSION: RefCell<Option<DuckSession>> = const { RefCell::new(None) };
+}
+
+/// One interactive `duckdb -json` process.
+///
+/// Each statement is followed by `SELECT '<token>' AS pv_marker`. Lines before
+/// that marker are the result. Cancelling parks the child where [`JobControl`]
+/// can kill it; the next query starts a new process.
+struct DuckSession {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout_rx: Receiver<std::io::Result<String>>,
+    stdout_thread: Option<thread::JoinHandle<()>>,
+    stderr_buf: Arc<Mutex<String>>,
+    stderr_thread: Option<thread::JoinHandle<()>>,
+    parked: Option<JobControl>,
+    shut: bool,
+}
+
+impl DuckSession {
+    fn spawn() -> Result<Self> {
+        let mut cmd = Command::new(duckdb_bin());
+        cmd.args(["-json", "-interactive", "-no-init"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn duckdb ({}). Is duckdb on PATH?",
+                duckdb_bin().display()
+            )
+        })?;
+        let stdin = child.stdin.take().context("duckdb stdin")?;
+        let stdout = child.stdout.take().context("duckdb stdout")?;
+        let stderr = child.stderr.take().context("duckdb stderr")?;
+
+        let (tx, stdout_rx) = mpsc::channel();
+        let stdout_thread = thread::Builder::new()
+            .name("parqview-duck-out".into())
+            .spawn(move || pump_stdout(stdout, tx))
+            .context("spawn stdout reader")?;
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_for_thread = Arc::clone(&stderr_buf);
+        let stderr_thread = thread::Builder::new()
+            .name("parqview-duck-err".into())
+            .spawn(move || pump_stderr(stderr, stderr_for_thread))
+            .context("spawn stderr reader")?;
+
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            stdout_rx,
+            stdout_thread: Some(stdout_thread),
+            stderr_buf,
+            stderr_thread: Some(stderr_thread),
+            parked: None,
+            shut: false,
+        })
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.shut
+    }
+
+    fn query_json(&mut self, sql: &str) -> Result<QueryResult> {
+        let start = std::time::Instant::now();
+        let line = self.exec(sql)?;
+        let elapsed_ms = start.elapsed().as_millis();
+        if line.is_empty() {
+            return Ok(empty_result(sql, elapsed_ms));
+        }
+        let val: Value =
+            serde_json::from_str(&line).with_context(|| format!("parse duckdb JSON:\n{line}"))?;
+        let arr = match val {
+            Value::Array(a) => a,
+            other => bail!("expected JSON array from duckdb, got {other}"),
+        };
+        if arr.is_empty() {
+            let (columns, types) = self.describe_columns(sql)?;
+            return Ok(QueryResult {
+                columns,
+                types,
+                rows: vec![],
+                row_count_hint: Some(0),
+                elapsed_ms,
+                sql: sql.to_string(),
+            });
+        }
+        let (columns, rows) = columns_and_rows(&arr)?;
+        let n = rows.len() as u64;
+        let types = infer_types(&columns, &rows);
+        Ok(QueryResult {
+            columns,
+            types,
+            rows,
+            row_count_hint: Some(n),
+            elapsed_ms,
+            sql: sql.to_string(),
+        })
+    }
+
+    /// Column names and types for an empty result. Cancel and a dead process
+    /// propagate; a describe failure leaves the columns blank.
+    fn describe_columns(&mut self, sql: &str) -> Result<(Vec<String>, Vec<String>)> {
+        let q = format!("SELECT column_name, column_type FROM (DESCRIBE ({sql}))");
+        match self.exec(&q) {
+            Ok(line) => Ok(columns_from_describe_json(&line)),
+            Err(e) if is_superseded(&e) || is_session_died(&e) => Err(e),
+            Err(_) => Ok((vec![], vec![])),
+        }
+    }
+
+    /// Run one statement. `Ok("")` means the statement produced no JSON row set
+    /// (a view, for example).
+    fn exec(&mut self, sql: &str) -> Result<String> {
+        let stmt = terminate_sql(sql)?;
+        if job_cancelled() {
+            return Err(superseded());
+        }
+        self.ensure_running()?;
+        {
+            let mut buf = self.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+            buf.clear();
+        }
+        self.park();
+        if job_cancelled() {
+            self.reclaim_or_die();
+            return Err(superseded());
+        }
+        let token = marker_token();
+        if let Err(e) = self.write_statement(&stmt, &token) {
+            self.shutdown();
+            return Err(session_died().context(e));
+        }
+
+        // DuckDB splits a JSON array across lines once it has more than one
+        // row. Several statements produce several arrays; the last one is
+        // the result. The marker statement is a single row, so it stays one line.
+        let mut pending = String::new();
+        let mut last_json: Option<String> = None;
+        loop {
+            if job_cancelled() {
+                self.shutdown();
+                return Err(superseded());
+            }
+            match self.stdout_rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(Ok(line)) => {
+                    if is_marker_line(&line, &token) {
+                        break;
+                    }
+                    if pending.is_empty() {
+                        let Some(payload) = bracket_payload(&line) else {
+                            continue;
+                        };
+                        pending.push_str(payload);
+                    } else {
+                        pending.push_str(line.trim());
+                    }
+                    take_complete_json(&mut pending, &mut last_json);
+                }
+                Ok(Err(e)) => {
+                    self.shutdown();
+                    return Err(session_died().context(e));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    let cancelled = job_cancelled();
+                    self.shutdown();
+                    return if cancelled {
+                        Err(superseded())
+                    } else {
+                        Err(session_died())
+                    };
+                }
+            }
+        }
+        if !self.reclaim_or_die() {
+            return if job_cancelled() {
+                Err(superseded())
+            } else {
+                Err(session_died())
+            };
+        }
+        if job_cancelled() {
+            self.shutdown();
+            return Err(superseded());
+        }
+        if last_json.is_none() && !pending.is_empty() {
+            last_json = Some(pending);
+        }
+        if last_json.is_none() {
+            let err = self.wait_stderr();
+            if !err.is_empty() {
+                bail!("{err}");
+            }
+            return Ok(String::new());
+        }
+        Ok(last_json.unwrap_or_default())
+    }
+
+    fn write_statement(&mut self, stmt: &str, token: &str) -> std::io::Result<()> {
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "duckdb stdin closed")
+        })?;
+        // Reset the mode in case an earlier statement changed it.
+        writeln!(stdin, ".mode json")?;
+        writeln!(stdin, "{stmt}")?;
+        writeln!(stdin, "SELECT '{token}' AS pv_marker;")?;
+        stdin.flush()
+    }
+
+    fn ensure_running(&mut self) -> Result<()> {
+        let running = self
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        if running {
+            Ok(())
+        } else {
+            self.shutdown();
+            Err(session_died())
+        }
+    }
+
+    fn park(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let Some((ctl, _)) = active_job() else {
+            self.child = Some(child);
+            return;
+        };
+        ctl.park_child(child);
+        self.parked = Some(ctl);
+    }
+
+    /// Take the child back. `false` means it is gone and the session is shut.
+    fn reclaim_or_die(&mut self) -> bool {
+        if let Some(ctl) = self.parked.take() {
+            self.child = ctl.take_child();
+        }
+        let running = self
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        if running {
+            true
+        } else {
+            self.shutdown();
+            false
+        }
+    }
+
+    fn wait_stderr(&self) -> String {
+        for _ in 0..8 {
+            let err = self.stderr_text();
+            if !err.is_empty() {
+                return err;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.stderr_text()
+    }
+
+    fn stderr_text(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim()
+            .to_string()
+    }
+
+    fn shutdown(&mut self) {
+        if self.shut {
+            return;
+        }
+        self.shut = true;
+        // Drop our stdin first. `Child::wait` only closes the handle still
+        // inside `Child`, and we already took that one out.
+        drop(self.stdin.take());
+        if let Some(ctl) = self.parked.take() {
+            self.child = ctl.take_child();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            // Reap on another thread. Waiting here deadlocks on Windows when
+            // the stdio pipes are still open in the reader threads.
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        self.stdout_thread.take();
+        self.stderr_thread.take();
+    }
+}
+
+impl Drop for DuckSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn pump_stdout(pipe: impl Read, tx: std::sync::mpsc::Sender<std::io::Result<String>>) {
+    let mut reader = BufReader::new(pipe);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if tx.send(Ok(line)).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                break;
+            }
+        }
+    }
+}
+
+fn pump_stderr(mut pipe: impl Read, buf: Arc<Mutex<String>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                buf.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_str(&text);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn active_job() -> Option<(JobControl, u64)> {
+    ACTIVE_JOB.with(|slot| slot.borrow().clone())
+}
+
+fn job_cancelled() -> bool {
+    active_job().is_some_and(|(ctl, id)| ctl.latest() != id)
+}
+
+fn marker_token() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("pvm{:x}{n:x}", std::process::id())
+}
+
+fn terminate_sql(sql: &str) -> Result<String> {
+    let t = sql.trim();
+    if t.is_empty() {
+        bail!("empty SQL");
+    }
+    if t.ends_with(';') {
+        Ok(t.to_string())
+    } else {
+        Ok(format!("{t};"))
+    }
+}
+
+fn bracket_payload(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let i = t.find('[')?;
+    Some(t[i..].trim())
+}
+
+/// Move every complete JSON value out of `buf`. The last one is kept.
+fn take_complete_json(buf: &mut String, last: &mut Option<String>) {
+    loop {
+        let Some(end) = json_value_end(buf) else {
+            return;
+        };
+        let rest = buf.split_off(end);
+        let value = std::mem::take(buf);
+        *buf = rest.trim_start().to_string();
+        if !value.trim().is_empty() {
+            *last = Some(value);
+        }
+    }
+}
+
+/// Byte index just past the first complete JSON object or array, if `s` has one.
+fn json_value_end(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut started = false;
+    for (i, c) in s.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '[' | '{' => {
+                depth += 1;
+                started = true;
+            }
+            ']' | '}' => {
+                depth -= 1;
+                if started && depth == 0 {
+                    return Some(i + c.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_marker_line(line: &str, token: &str) -> bool {
+    let Some(payload) = bracket_payload(line) else {
+        return false;
+    };
+    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == format!("[{{\"pv_marker\":\"{token}\"}}]")
+}
+
+fn empty_result(sql: &str, elapsed_ms: u128) -> QueryResult {
+    QueryResult {
+        columns: vec![],
+        types: vec![],
+        rows: vec![],
+        row_count_hint: Some(0),
+        elapsed_ms,
+        sql: sql.to_string(),
+    }
+}
+
 /// Names and DuckDB types in DESCRIBE order. Used when a query returns no rows,
 /// so JSON key order cannot be observed.
-fn describe_sql_columns(sql: &str) -> (Vec<String>, Vec<String>) {
-    let desc_sql = format!("SELECT column_name, column_type FROM (DESCRIBE ({sql}))");
-    let mut cmd = Command::new(duckdb_bin());
-    cmd.args(["-json", "-c", &desc_sql]);
-    let Ok(out) = run_duckdb(cmd, "describe columns".into()) else {
-        return (vec![], vec![]);
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if stdout.is_empty() {
-        return (vec![], vec![]);
-    }
-    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&stdout) else {
+fn columns_from_describe_json(stdout: &str) -> (Vec<String>, Vec<String>) {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(stdout.trim()) else {
         return (vec![], vec![]);
     };
     let mut cols = Vec::new();
@@ -618,6 +1044,102 @@ mod tests {
             panic!("{:?}", rows[0][0]);
         };
         assert!(!doc.contains('\n'), "{doc}");
+    }
+
+    #[test]
+    fn json_chunks_keep_the_last_complete_value() {
+        let mut buf = String::new();
+        let mut last = None;
+        buf.push_str("[{\"a\":1}]");
+        take_complete_json(&mut buf, &mut last);
+        buf.push_str("[{\"b\":2}]");
+        take_complete_json(&mut buf, &mut last);
+        assert_eq!(last.as_deref(), Some("[{\"b\":2}]"));
+        assert!(buf.is_empty());
+
+        let mut buf = "[{\"column_name\":\"id\",\"column_type\":\"BIGINT\"},".to_string();
+        let mut last = None;
+        take_complete_json(&mut buf, &mut last);
+        assert!(last.is_none());
+        buf.push_str("{\"column_name\":\"revenue\",\"column_type\":\"VARCHAR\"}]");
+        take_complete_json(&mut buf, &mut last);
+        assert!(last.unwrap().contains("revenue"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn session_keeps_a_view_across_queries() {
+        if Command::new(duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let name = format!("pv_probe_{}", std::process::id());
+        query_json(&format!("CREATE OR REPLACE VIEW {name} AS SELECT 42 AS n"))
+            .expect("create view");
+        let r = query_json(&format!("SELECT n FROM {name}")).expect("select view");
+        assert_eq!(r.get(&r.rows[0], "n"), Some("42"));
+        let err = query_json("not sql").expect_err("bad sql");
+        assert!(!is_superseded(&err), "{err:#}");
+        let r = query_json("SELECT 5 AS n").expect("session survived the error");
+        assert_eq!(r.get(&r.rows[0], "n"), Some("5"));
+        let r = query_json("SELECT 1 AS a; SELECT 2 AS b").expect("last statement");
+        assert_eq!(r.columns, ["b"]);
+        assert_eq!(r.get(&r.rows[0], "b"), Some("2"));
+    }
+
+    #[test]
+    fn session_restarts_after_the_process_dies() {
+        if Command::new(duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let name = format!("pv_dead_{}", std::process::id());
+        query_json(&format!("CREATE OR REPLACE VIEW {name} AS SELECT 1 AS n")).expect("create");
+        drop_session();
+        let missing = query_json(&format!("SELECT * FROM {name}"));
+        assert!(missing.is_err(), "a new process must not keep the view");
+        let r = query_json("SELECT 6 AS n").expect("restarted session");
+        assert_eq!(r.get(&r.rows[0], "n"), Some("6"));
+    }
+
+    #[test]
+    fn session_query_can_be_cancelled() {
+        if Command::new(duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        query_json("SELECT 1").expect("warm session");
+        let ctl = JobControl::new();
+        ctl.set_latest(1);
+        set_active_job(Some((ctl.clone(), 1)));
+        let ctl2 = ctl.clone();
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            ctl2.set_latest(2);
+            ctl2.cancel_running();
+        });
+        let start = std::time::Instant::now();
+        let err = query_json("SELECT sum(random()) FROM range(30000000)")
+            .expect_err("long query should be cancelled");
+        assert!(is_superseded(&err), "{err:#}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "cancel took {:?}",
+            start.elapsed()
+        );
+        killer.join().unwrap();
+        set_active_job(None);
+        let r = query_json("SELECT 7 AS n").expect("session restarts after cancel");
+        assert_eq!(r.get(&r.rows[0], "n"), Some("7"));
     }
 
     #[test]

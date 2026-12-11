@@ -1,8 +1,8 @@
 //! Open / query / describe work, and the thread that runs it.
 //!
 //! The UI submits a job and keeps painting. The worker thread calls the
-//! same functions the UI used to call inline, and a newer job cancels the
-//! DuckDB process that is already running.
+//! same functions the UI used to call inline. That thread keeps one DuckDB
+//! process; a newer job kills it, and the next call starts it again.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
