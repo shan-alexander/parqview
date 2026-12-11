@@ -40,6 +40,10 @@ pub struct ParqApp {
     preview_limit: u64,
     /// `total_rows` counts the open file. Show it beside the grid only for that preview.
     show_file_total: bool,
+    /// Applied when the in-flight query finishes. Header sort keeps the preview total.
+    keep_file_total: bool,
+    /// Header sort currently applied to `sql`. Cleared when the user runs their own SQL.
+    sort: Option<ColumnSort>,
     show_schema: bool,
     theme_applied: bool,
     /// `None` until the worker reports. Avoids a false "missing" flash at startup.
@@ -62,6 +66,8 @@ impl Default for ParqApp {
             runtime: Runtime::spawn(),
             preview_limit: 100,
             show_file_total: false,
+            keep_file_total: false,
+            sort: None,
             show_schema: true,
             theme_applied: false,
             duckdb_version: None,
@@ -149,6 +155,8 @@ impl ParqApp {
                 self.sql = sql;
                 self.result = result;
                 self.show_file_total = true;
+                self.keep_file_total = true;
+                self.sort = None;
                 if let Some(message) = error {
                     self.screen = Screen::Failed { message };
                 } else {
@@ -159,12 +167,29 @@ impl ParqApp {
     }
 
     fn run_sql(&mut self) {
+        self.sort = None;
+        self.execute_sql(false);
+    }
+
+    /// Re-run `sql` against the whole relation. `keep_file_total` is for a sorted file preview.
+    fn execute_sql(&mut self, keep_file_total: bool) {
         let sql = self.sql.trim().to_string();
         if sql.is_empty() {
             self.fail_now("SQL is empty".into());
             return;
         }
+        self.keep_file_total = keep_file_total;
         self.start_job(JobKind::Sql { sql });
+    }
+
+    fn sort_by_header(&mut self, column: String) {
+        let descending = match &self.sort {
+            Some(sort) if sort.column == column => !sort.descending,
+            _ => false,
+        };
+        self.sql = sql_ordered(&self.sql, &column, descending, self.preview_limit);
+        self.sort = Some(ColumnSort { column, descending });
+        self.execute_sql(self.show_file_total);
     }
 
     fn apply_query(&mut self, r: QueryResult) {
@@ -175,7 +200,9 @@ impl ParqApp {
             r.elapsed_ms
         );
         self.result = Some(r);
-        self.show_file_total = false;
+        if !self.keep_file_total {
+            self.show_file_total = false;
+        }
         self.screen = Screen::Ready { status };
     }
 
@@ -195,6 +222,7 @@ impl ParqApp {
         let status = format!("✓ {summary}  ·  {} ms", r.elapsed_ms);
         self.result = Some(r);
         self.show_file_total = false;
+        self.sort = None;
         self.screen = Screen::Ready { status };
     }
 
@@ -567,6 +595,7 @@ impl eframe::App for ParqApp {
         }
 
         // ── Center: results (horizontal + vertical scroll) ───────────────
+        let mut sort_col = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -687,12 +716,36 @@ impl eframe::App for ParqApp {
                                 });
                                 for c in cols {
                                     header.col(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(c)
-                                                .strong()
-                                                .color(theme::ACCENT)
-                                                .small(),
-                                        );
+                                        let arrow = self
+                                            .sort
+                                            .as_ref()
+                                            .filter(|sort| sort.column == *c)
+                                            .map(|sort| {
+                                                if sort.descending {
+                                                    " ▼"
+                                                } else {
+                                                    " ▲"
+                                                }
+                                            })
+                                            .unwrap_or("");
+                                        let label = format!("{c}{arrow}");
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(label)
+                                                        .strong()
+                                                        .small()
+                                                        .color(theme::ACCENT),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(
+                                                "Sort the whole result, then apply the row limit",
+                                            )
+                                            .clicked()
+                                        {
+                                            sort_col = Some(c.clone());
+                                        }
                                     });
                                 }
                             })
@@ -744,6 +797,169 @@ impl eframe::App for ParqApp {
                             });
                     });
             });
+        if let Some(column) = sort_col {
+            self.sort_by_header(column);
+        }
+    }
+}
+
+struct ColumnSort {
+    column: String,
+    descending: bool,
+}
+
+/// ORDER BY the full statement, then LIMIT. A trailing LIMIT is removed first
+/// so the sort is not applied to an already truncated page.
+fn sql_ordered(sql: &str, column: &str, descending: bool, limit: u64) -> String {
+    let body = sort_body(sql);
+    if body.is_empty() {
+        return String::new();
+    }
+    let dir = if descending { "DESC" } else { "ASC" };
+    format!(
+        "SELECT * FROM ({body}) AS pv_sort ORDER BY {} {dir} LIMIT {limit}",
+        quote_ident(column)
+    )
+}
+
+/// Statement with a trailing page limit removed, and with one of our own
+/// sort wrappers peeled off so a second click replaces the sort.
+fn sort_body(sql: &str) -> &str {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let core = match limit_cut(trimmed) {
+        Some(cut) => trimmed[..cut].trim(),
+        None => trimmed,
+    };
+    peel_our_sort(core).unwrap_or(core)
+}
+
+fn peel_our_sort(sql: &str) -> Option<&str> {
+    let prefix = "SELECT * FROM (";
+    if !sql.starts_with(prefix) {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut depth = 1i32;
+    let mut in_str = false;
+    let mut i = prefix.len();
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => {
+                in_str = true;
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let after = sql[i + 1..].trim_start();
+                    if after.starts_with("AS pv_sort ORDER BY ") {
+                        return Some(sql[prefix.len()..i].trim());
+                    }
+                    return None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Byte index of a trailing top-level `LIMIT`/`OFFSET` clause, if the rest of
+/// the statement is only that clause.
+fn limit_cut(sql: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut i = 0;
+    let mut cut = None;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => {
+                in_str = true;
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ if depth == 0 && (keyword_at(sql, i, "limit") || keyword_at(sql, i, "offset")) => {
+                if tail_is_limit_clause(&sql[i..]) {
+                    cut = Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    cut
+}
+
+fn keyword_at(sql: &str, index: usize, word: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let word = word.as_bytes();
+    if index + word.len() > bytes.len() {
+        return false;
+    }
+    if index > 0 && is_ident_byte(bytes[index - 1]) {
+        return false;
+    }
+    let end = index + word.len();
+    if end < bytes.len() && is_ident_byte(bytes[end]) {
+        return false;
+    }
+    bytes[index..end].eq_ignore_ascii_case(word)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn tail_is_limit_clause(tail: &str) -> bool {
+    let words: Vec<&str> = tail.split_whitespace().collect();
+    let is_uint = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_limit = |s: &str| s.eq_ignore_ascii_case("limit");
+    let is_offset = |s: &str| s.eq_ignore_ascii_case("offset");
+    match words.as_slice() {
+        [a, n] if is_limit(a) && is_uint(n) => true,
+        [a, n] if is_offset(a) && is_uint(n) => true,
+        [a, n, b, m] if is_limit(a) && is_uint(n) && is_offset(b) && is_uint(m) => true,
+        [a, n, b, m] if is_offset(a) && is_uint(n) && is_limit(b) && is_uint(m) => true,
+        _ => false,
     }
 }
 
@@ -959,6 +1175,54 @@ mod tests {
         let sql = sql.canonicalize().unwrap_or(sql);
         assert!(loaded.open_data.is_none());
         assert_eq!(loaded.load_sql.as_deref(), Some(sql.as_path()));
+    }
+
+    #[test]
+    fn header_sort_orders_the_full_query_before_limit() {
+        let page = "SELECT * FROM data LIMIT 100";
+        let sorted = sql_ordered(page, "revenue", false, 100);
+        assert!(
+            !sorted.contains("LIMIT 100) AS"),
+            "the page limit must not stay inside the sort: {sorted}"
+        );
+        assert!(
+            sorted.contains("ORDER BY \"revenue\" ASC LIMIT 100"),
+            "{sorted}"
+        );
+        assert!(sorted.contains("SELECT * FROM data"), "{sorted}");
+
+        let again = sql_ordered(&sorted, "revenue", true, 100);
+        assert!(
+            again.matches("ORDER BY").count() == 1,
+            "toggle should not nest another sort: {again}"
+        );
+        assert!(
+            again.contains("ORDER BY \"revenue\" DESC LIMIT 100"),
+            "{again}"
+        );
+
+        let filtered = "SELECT * FROM data WHERE id > 1 LIMIT 50 OFFSET 2";
+        let kept = sql_ordered(filtered, "id", false, 25);
+        assert!(kept.contains("WHERE id > 1"), "{kept}");
+        assert!(!kept.contains("OFFSET"), "{kept}");
+        assert!(kept.contains("LIMIT 25"), "{kept}");
+
+        let inner = "SELECT * FROM (SELECT * FROM data LIMIT 5) t";
+        let wrapped = sql_ordered(inner, "id", false, 10);
+        assert!(
+            wrapped.contains("LIMIT 5"),
+            "an inner limit is not the page size: {wrapped}"
+        );
+        assert!(wrapped.contains("LIMIT 10"), "{wrapped}");
+
+        let named = sql_ordered("SELECT * FROM data", "a\"b", false, 3);
+        assert!(named.contains("ORDER BY \"a\"\"b\" ASC"), "{named}");
+
+        assert_eq!(
+            sql_ordered("SELECT limit FROM data", "limit", false, 4)
+                .contains("SELECT limit FROM data"),
+            true
+        );
     }
 
     #[test]
