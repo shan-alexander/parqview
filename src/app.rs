@@ -74,33 +74,17 @@ impl ParqApp {
         theme::apply_theme(&cc.egui_ctx);
         app.theme_applied = true;
 
-        if let Some(p) = initial {
-            let p = p.canonicalize().unwrap_or(p);
-            if p.is_dir() {
-                app.tree.set_root(p.clone());
-                if let Some(first) = find_first_tabular(&p, 0) {
-                    app.open_data_file(first);
-                }
-            } else if p.is_file() {
-                if let Some(parent) = p.parent() {
-                    app.tree.set_root(parent.to_path_buf());
-                    app.tree.selected = Some(p.clone());
-                }
-                if FolderTree::is_sql(&p) {
-                    // CLI arg: allow loading sql from argv
-                    app.load_sql_file(p);
-                } else if FolderTree::is_tabular(&p) {
-                    app.open_data_file(p);
-                }
-            }
-        } else {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            if cwd.is_dir() {
-                app.tree.set_root(cwd.clone());
-                if let Some(first) = find_first_tabular(&cwd, 0) {
-                    app.open_data_file(first);
-                }
-            }
+        let plan = startup_from(initial);
+        if let Some(root) = plan.root {
+            app.tree.set_root(root);
+        }
+        if let Some(selected) = plan.selected {
+            app.tree.selected = Some(selected);
+        }
+        if let Some(path) = plan.load_sql {
+            app.load_sql_file(path);
+        } else if let Some(path) = plan.open_data {
+            app.open_data_file(path);
         }
         app
     }
@@ -772,29 +756,47 @@ fn preview_line(cell: &str) -> String {
     }
 }
 
-fn find_first_tabular(dir: &std::path::Path, depth: u32) -> Option<PathBuf> {
-    if depth > 6 {
-        return None;
+/// What to show before the first click. A folder argument only sets the tree root.
+struct Startup {
+    root: Option<PathBuf>,
+    selected: Option<PathBuf>,
+    open_data: Option<PathBuf>,
+    load_sql: Option<PathBuf>,
+}
+
+fn startup_from(initial: Option<PathBuf>) -> Startup {
+    let mut plan = Startup {
+        root: None,
+        selected: None,
+        open_data: None,
+        load_sql: None,
+    };
+    let Some(p) = initial else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if cwd.is_dir() {
+            plan.root = Some(cwd);
+        }
+        return plan;
+    };
+    let p = p.canonicalize().unwrap_or(p);
+    if p.is_dir() {
+        plan.root = Some(p);
+        return plan;
     }
-    let rd = std::fs::read_dir(dir).ok()?;
-    let mut subdirs = Vec::new();
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if p.is_file() && FolderTree::is_supported(&p) && !FolderTree::is_sql(&p) {
-            return Some(p);
-        } else if p.is_dir() {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !name.starts_with('.') && name != "lost+found" && name != "build-cache" {
-                subdirs.push(p);
+    if p.is_file() {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                plan.root = Some(parent.to_path_buf());
             }
         }
-    }
-    for sub in subdirs {
-        if let Some(found) = find_first_tabular(&sub, depth + 1) {
-            return Some(found);
+        plan.selected = Some(p.clone());
+        if FolderTree::is_sql(&p) {
+            plan.load_sql = Some(p);
+        } else if FolderTree::is_tabular(&p) {
+            plan.open_data = Some(p);
         }
     }
-    None
+    plan
 }
 
 #[cfg(test)]
@@ -865,5 +867,69 @@ mod tests {
             .and_then(|row| row.first())
             .and_then(Cell::as_str);
         assert_eq!(cell, Some("7"));
+    }
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_workspace() -> TempDir {
+        let path = std::env::temp_dir().join(format!(
+            "parqview-startup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    #[test]
+    fn startup_does_not_open_the_first_file_in_a_folder() {
+        let dir = temp_workspace();
+        std::fs::write(dir.0.join("a.csv"), "id\n1\n").unwrap();
+        std::fs::create_dir(dir.0.join("nested")).unwrap();
+        std::fs::write(dir.0.join("nested").join("b.parquet"), b"").unwrap();
+
+        let plan = startup_from(Some(dir.0.clone()));
+        let root = plan.root.expect("folder becomes the tree root");
+        assert_eq!(root, dir.0.canonicalize().unwrap_or(dir.0.clone()));
+        assert!(plan.open_data.is_none());
+        assert!(plan.load_sql.is_none());
+        assert!(plan.selected.is_none());
+    }
+
+    #[test]
+    fn startup_opens_an_explicit_file_and_loads_sql() {
+        let dir = temp_workspace();
+        let data = dir.0.join("rows.csv");
+        let sql = dir.0.join("q.sql");
+        std::fs::write(&data, "id\n1\n").unwrap();
+        std::fs::write(&sql, "SELECT 1;\n").unwrap();
+
+        let opened = startup_from(Some(data.clone()));
+        let data = data.canonicalize().unwrap_or(data);
+        assert_eq!(opened.open_data.as_deref(), Some(data.as_path()));
+        assert!(opened.load_sql.is_none());
+        assert!(opened.root.is_some());
+
+        let loaded = startup_from(Some(sql.clone()));
+        let sql = sql.canonicalize().unwrap_or(sql);
+        assert!(loaded.open_data.is_none());
+        assert_eq!(loaded.load_sql.as_deref(), Some(sql.as_path()));
+    }
+
+    #[test]
+    fn startup_with_no_args_leaves_results_empty() {
+        let plan = startup_from(None);
+        assert!(plan.root.is_some());
+        assert!(plan.open_data.is_none());
+        assert!(plan.load_sql.is_none());
+        assert!(plan.selected.is_none());
     }
 }
