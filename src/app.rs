@@ -14,6 +14,9 @@ use crate::theme;
 use crate::tree::{FolderTree, TreeAction};
 
 const IDLE_HINT: &str = "Open a folder · parquet · csv · json · jsonl · sql";
+const PREF_ROOT: &str = "parqview.tree_root";
+const PREF_LIMIT: &str = "parqview.preview_limit";
+const PREF_SCHEMA: &str = "parqview.show_schema";
 
 /// What the status bar is showing. Data (`result`, `schema`) stays put while loading.
 #[derive(Debug)]
@@ -107,19 +110,59 @@ impl ParqApp {
         theme::apply_theme(&cc.egui_ctx);
         app.theme_applied = true;
 
+        if let Some(storage) = cc.storage {
+            app.load_prefs(storage);
+        }
+        app.apply_startup(initial);
+        app
+    }
+
+    /// CLI path wins over the remembered folder. With no argument, a restored
+    /// folder stays and the current directory is only the fallback.
+    fn apply_startup(&mut self, initial: Option<PathBuf>) {
+        let keep_restored_root = initial.is_none() && self.tree.root.is_some();
         let plan = startup_from(initial);
-        if let Some(root) = plan.root {
-            app.tree.set_root(root);
+        if !keep_restored_root {
+            if let Some(root) = plan.root {
+                self.tree.set_root(root);
+            }
         }
         if let Some(selected) = plan.selected {
-            app.tree.selected = Some(selected);
+            self.tree.selected = Some(selected);
         }
         if let Some(path) = plan.load_sql {
-            app.load_sql_file(path);
+            self.load_sql_file(path);
         } else if let Some(path) = plan.open_data {
-            app.open_data_file(path);
+            self.open_data_file(path);
         }
-        app
+    }
+
+    fn load_prefs(&mut self, storage: &dyn eframe::Storage) {
+        if let Some(raw) = storage.get_string(PREF_LIMIT) {
+            if let Ok(n) = raw.parse::<u64>() {
+                self.preview_limit = n.clamp(1, 50_000);
+            }
+        }
+        if let Some(raw) = storage.get_string(PREF_SCHEMA) {
+            self.show_schema = raw != "0";
+        }
+        if let Some(raw) = storage.get_string(PREF_ROOT) {
+            let path = PathBuf::from(raw);
+            if path.is_dir() {
+                self.tree.set_root(path);
+            }
+        }
+    }
+
+    fn save_prefs(&self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(PREF_LIMIT, self.preview_limit.to_string());
+        storage.set_string(
+            PREF_SCHEMA,
+            if self.show_schema { "1" } else { "0" }.to_string(),
+        );
+        if let Some(root) = &self.tree.root {
+            storage.set_string(PREF_ROOT, root.to_string_lossy().into_owned());
+        }
     }
 
     fn load_sql_file(&mut self, path: PathBuf) {
@@ -367,6 +410,10 @@ impl ParqApp {
 }
 
 impl eframe::App for ParqApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.save_prefs(storage);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.theme_applied {
             theme::apply_theme(ctx);
@@ -1379,6 +1426,7 @@ fn startup_from(initial: Option<PathBuf>) -> Startup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::Storage;
 
     #[test]
     fn test_open_datalake_parquet_files() {
@@ -1464,6 +1512,68 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         TempDir(path)
+    }
+
+    struct MemStore(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for MemStore {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_string(), value);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn prefs_roundtrip_the_folder_limit_and_schema_panel() {
+        let dir = temp_workspace();
+        let other = temp_workspace();
+        let mut app = ParqApp::default();
+        app.tree.set_root(dir.0.clone());
+        app.preview_limit = 250;
+        app.show_schema = false;
+
+        let mut store = MemStore(std::collections::HashMap::new());
+        app.save_prefs(&mut store);
+
+        let mut restored = ParqApp::default();
+        restored.load_prefs(&store);
+        assert_eq!(restored.tree.root.as_deref(), Some(dir.0.as_path()));
+        assert_eq!(restored.preview_limit, 250);
+        assert!(!restored.show_schema);
+        assert!(
+            restored.open_path.is_none(),
+            "a remembered folder is not opened"
+        );
+
+        restored.apply_startup(None);
+        assert_eq!(
+            restored.tree.root.as_deref(),
+            Some(dir.0.as_path()),
+            "no CLI argument keeps the remembered folder"
+        );
+
+        restored.apply_startup(Some(other.0.clone()));
+        let cli_root = other.0.canonicalize().unwrap_or_else(|_| other.0.clone());
+        assert_eq!(restored.tree.root.as_deref(), Some(cli_root.as_path()));
+
+        store.set_string(PREF_ROOT, "this-folder-does-not-exist-parqview".into());
+        store.set_string(PREF_LIMIT, "999999".into());
+        store.set_string(PREF_SCHEMA, "1".into());
+        let mut clamped = ParqApp::default();
+        clamped.load_prefs(&store);
+        assert!(clamped.tree.root.is_none());
+        assert_eq!(clamped.preview_limit, 50_000);
+        assert!(clamped.show_schema);
+
+        store.set_string(PREF_LIMIT, "nope".into());
+        let mut ignored = ParqApp::default();
+        ignored.load_prefs(&store);
+        assert_eq!(ignored.preview_limit, 100);
     }
 
     #[test]

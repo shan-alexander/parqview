@@ -14,7 +14,7 @@ name = "parqview"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow"] }
+eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow", "persistence"] }
 egui = "0.31"
 egui_extras = { version = "0.31", features = ["all_loaders"] }
 rfd = "0.15"
