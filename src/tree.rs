@@ -36,6 +36,8 @@ pub struct FolderTree {
     pub error: Option<String>,
     /// Case-insensitive substring. Blank shows every entry.
     filter: String,
+    /// Row to bring into view after a key press. Cleared once painted.
+    scroll_to: Option<usize>,
 }
 
 pub fn path_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
@@ -252,17 +254,20 @@ impl FolderTree {
         ui.add_space(4.0);
         ui.separator();
 
+        let mut filter_focused = false;
         ui.horizontal(|ui| {
             let width = if self.filter.trim().is_empty() {
                 ui.available_width()
             } else {
                 (ui.available_width() - 28.0).max(40.0)
             };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter names")
-                    .desired_width(width),
-            );
+            filter_focused = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("Filter names")
+                        .desired_width(width),
+                )
+                .has_focus();
             if !self.filter.is_empty()
                 && ui.small_button("×").on_hover_text("Clear filter").clicked()
             {
@@ -272,12 +277,23 @@ impl FolderTree {
         ui.add_space(4.0);
 
         self.ensure_listed(&root);
+        if let Some(key_action) = self.handle_keys(ui, &root, filter_focused) {
+            action = Some(key_action);
+        }
+        self.ensure_listed(&root);
         let total = self.row_count(&root);
         let row_h = ui.spacing().interact_size.y;
         egui::ScrollArea::both()
             .id_salt("folder_tree_scroll")
             .auto_shrink([false, false])
             .show_rows(ui, row_h, total, |ui, range| {
+                if let Some(index) = self.scroll_to.take() {
+                    let y = index as f32 * (row_h + ui.spacing().item_spacing.y);
+                    ui.scroll_to_rect(
+                        egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(1.0, row_h)),
+                        Some(egui::Align::Center),
+                    );
+                }
                 for row in self.rows_in(&root, range) {
                     if let Some(a) = self.draw_row(ui, &row) {
                         action = Some(a);
@@ -512,6 +528,213 @@ impl FolderTree {
         })
     }
 
+    fn handle_keys(
+        &mut self,
+        ui: &mut egui::Ui,
+        root: &Path,
+        filter_focused: bool,
+    ) -> Option<TreeAction> {
+        let typing_elsewhere = ui.ctx().wants_keyboard_input() && !filter_focused;
+        if typing_elsewhere {
+            return None;
+        }
+        let mods = egui::Modifiers::NONE;
+        let (up, down, left, right, enter) = ui.input_mut(|input| {
+            (
+                input.count_and_consume_key(mods, egui::Key::ArrowUp),
+                input.count_and_consume_key(mods, egui::Key::ArrowDown),
+                if filter_focused {
+                    0
+                } else {
+                    input.count_and_consume_key(mods, egui::Key::ArrowLeft)
+                },
+                if filter_focused {
+                    0
+                } else {
+                    input.count_and_consume_key(mods, egui::Key::ArrowRight)
+                },
+                input.count_and_consume_key(mods, egui::Key::Enter),
+            )
+        });
+        let mut action = None;
+        for _ in 0..up {
+            self.navigate(root, TreeKey::Up);
+        }
+        for _ in 0..down {
+            self.navigate(root, TreeKey::Down);
+        }
+        for _ in 0..left {
+            self.navigate(root, TreeKey::Left);
+        }
+        for _ in 0..right {
+            self.navigate(root, TreeKey::Right);
+        }
+        for _ in 0..enter {
+            action = self.navigate(root, TreeKey::Enter);
+        }
+        action
+    }
+
+    fn navigate(&mut self, root: &Path, key: TreeKey) -> Option<TreeAction> {
+        match key {
+            TreeKey::Up => self.move_selection(root, -1),
+            TreeKey::Down => self.move_selection(root, 1),
+            TreeKey::Left => self.collapse_or_parent(root),
+            TreeKey::Right => self.expand_or_child(root),
+            TreeKey::Enter => return self.activate_selected(root),
+        }
+        None
+    }
+
+    fn move_selection(&mut self, root: &Path, delta: isize) {
+        let total = self.row_count(root);
+        if total == 0 {
+            return;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.index_of(root, path));
+        let next = match current {
+            Some(index) => {
+                let next = index as isize + delta;
+                if next < 0 {
+                    0
+                } else if next >= total as isize {
+                    total - 1
+                } else {
+                    next as usize
+                }
+            }
+            None => {
+                if delta < 0 {
+                    total - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.select_index(root, next);
+    }
+
+    fn select_index(&mut self, root: &Path, index: usize) {
+        let Some(row) = self.rows_in(root, index..index + 1).into_iter().next() else {
+            return;
+        };
+        self.selected = Some(row.path);
+        self.scroll_to = Some(index);
+    }
+
+    fn collapse_or_parent(&mut self, root: &Path) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        if path.is_dir() && self.expanded.contains(&path) {
+            self.expanded.remove(&path);
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if parent == root {
+            return;
+        }
+        if let Some(index) = self.index_of(root, parent) {
+            self.select_index(root, index);
+        }
+    }
+
+    fn expand_or_child(&mut self, root: &Path) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        if !path.is_dir() {
+            return;
+        }
+        if !self.expanded.contains(&path) {
+            self.expanded.insert(path);
+            return;
+        }
+        let Some(index) = self.index_of(root, &path) else {
+            return;
+        };
+        let Some(row) = self.rows_in(root, index + 1..index + 2).into_iter().next() else {
+            return;
+        };
+        if row.path.starts_with(&path) {
+            self.select_index(root, index + 1);
+        }
+    }
+
+    fn activate_selected(&mut self, root: &Path) -> Option<TreeAction> {
+        let visible = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.index_of(root, path))
+            .is_some();
+        if !visible {
+            self.move_selection(root, 1);
+        }
+        let path = self.selected.clone()?;
+        if path.is_dir() {
+            if self.expanded.contains(&path) {
+                self.expanded.remove(&path);
+            } else {
+                self.expanded.insert(path);
+            }
+            None
+        } else {
+            Some(activate_file(&path))
+        }
+    }
+
+    fn index_of(&self, dir: &Path, target: &Path) -> Option<usize> {
+        let mut cursor = 0;
+        self.index_in(dir, target, &mut cursor)
+    }
+
+    fn index_in(&self, dir: &Path, target: &Path, cursor: &mut usize) -> Option<usize> {
+        if self.filtering() {
+            for (i, (show, child)) in self.filtered_plan(dir).into_iter().enumerate() {
+                if show {
+                    let path = self.row_at(dir, i, 0)?.path;
+                    if path == target {
+                        return Some(*cursor);
+                    }
+                    *cursor += 1;
+                }
+                if let Some(child) = child {
+                    if let Some(found) = self.index_in(&child, target, cursor) {
+                        return Some(found);
+                    }
+                }
+            }
+            return None;
+        }
+        let n = self
+            .cache
+            .get(dir)
+            .map(|entries| entries.len())
+            .unwrap_or(0);
+        for i in 0..n {
+            let (path, expanded) = {
+                let entry = self.cache.get(dir)?.get(i)?;
+                let expanded = entry.is_dir && self.expanded.contains(&entry.path);
+                (entry.path.clone(), expanded)
+            };
+            if path == target {
+                return Some(*cursor);
+            }
+            *cursor += 1;
+            if expanded {
+                if let Some(found) = self.index_in(&path, target, cursor) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
     fn draw_row(&mut self, ui: &mut egui::Ui, row: &TreeRow) -> Option<TreeAction> {
         let mut action = None;
         let indent = (row.depth as f32) * 14.0;
@@ -584,6 +807,15 @@ impl FolderTree {
         }
         action
     }
+}
+
+#[derive(Clone, Copy)]
+enum TreeKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
 }
 
 struct TreeRow {
@@ -755,6 +987,60 @@ mod tests {
         match activate_file(Path::new("Q.SQL")) {
             TreeAction::LoadSql(_) => {}
             other => panic!("expected LoadSql, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn arrow_keys_move_through_visible_rows_and_enter_activates() {
+        let dir = temp_workspace();
+        std::fs::create_dir(dir.0.join("nested")).unwrap();
+        std::fs::write(dir.0.join("nested").join("inside.csv"), "id\n").unwrap();
+        std::fs::write(dir.0.join("alpha.csv"), "id\n").unwrap();
+        std::fs::write(dir.0.join("beta.sql"), "SELECT 1;\n").unwrap();
+
+        let mut tree = FolderTree::default();
+        tree.set_root(dir.0.clone());
+        tree.ensure_listed(&dir.0);
+
+        assert!(tree.navigate(&dir.0, TreeKey::Down).is_none());
+        assert_eq!(
+            tree.selected.as_deref().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("nested"))
+        );
+        assert_eq!(tree.scroll_to, Some(0));
+
+        tree.navigate(&dir.0, TreeKey::Right);
+        assert!(tree.expanded.contains(&dir.0.join("nested")));
+        tree.ensure_listed(&dir.0);
+
+        tree.navigate(&dir.0, TreeKey::Down);
+        assert_eq!(
+            tree.selected.as_deref().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("inside.csv"))
+        );
+
+        tree.navigate(&dir.0, TreeKey::Left);
+        assert_eq!(
+            tree.selected.as_deref().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("nested"))
+        );
+        tree.navigate(&dir.0, TreeKey::Left);
+        assert!(!tree.expanded.contains(&dir.0.join("nested")));
+
+        tree.navigate(&dir.0, TreeKey::Up);
+        assert_eq!(
+            tree.selected.as_deref().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("nested")),
+            "up from the first row stays put"
+        );
+
+        tree.filter = "beta".into();
+        tree.ensure_listed(&dir.0);
+        match tree.navigate(&dir.0, TreeKey::Enter) {
+            Some(TreeAction::LoadSql(path)) => {
+                assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("beta.sql"));
+            }
+            other => panic!("expected to load beta.sql, got {other:?}"),
         }
     }
 }
