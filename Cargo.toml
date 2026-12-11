@@ -1,11 +1,12 @@
 [package]
 name = "parqview"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Lightweight egui + DuckDB parquet explorer for local data files and directories"
+description = "Native egui explorer for local Parquet, CSV, and JSON, queried with the DuckDB CLI"
 license = "MIT"
 repository = "https://github.com/shan-alexander/parqview"
 readme = "README.md"
+exclude = ["ASC"]
 keywords = ["parquet", "csv", "duckdb", "egui", "data-viewer"]
 categories = ["command-line-utilities", "visualization"]
 
