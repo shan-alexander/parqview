@@ -553,28 +553,29 @@ impl FolderTree {
                 };
                 let text = egui::RichText::new(format!("{icon} {}", row.name)).color(color);
                 let resp = ui.selectable_label(selected, text);
+                let activate = resp.clicked() || resp.double_clicked();
 
-                // SQL: left-click selects; right-click loads it into the editor.
                 if is_sql {
                     resp.context_menu(|ui| {
                         if ui.button("Load SQL into editor").clicked() {
                             self.selected = Some(row.path.clone());
-                            action = Some(TreeAction::LoadSql(row.path.clone()));
+                            action = Some(activate_file(&row.path));
                             ui.close_menu();
                         }
                     });
-                    if resp.clicked() {
+                    if activate {
                         self.selected = Some(row.path.clone());
+                        action = Some(activate_file(&row.path));
                     }
                 } else {
-                    if resp.clicked() || resp.double_clicked() {
+                    if activate {
                         self.selected = Some(row.path.clone());
-                        action = Some(TreeAction::OpenData(row.path.clone()));
+                        action = Some(activate_file(&row.path));
                     }
                     resp.context_menu(|ui| {
                         if ui.button("Open").clicked() {
                             self.selected = Some(row.path.clone());
-                            action = Some(TreeAction::OpenData(row.path.clone()));
+                            action = Some(activate_file(&row.path));
                             ui.close_menu();
                         }
                     });
@@ -590,6 +591,15 @@ struct TreeRow {
     name: String,
     path: PathBuf,
     is_dir: bool,
+}
+
+/// Left-click, Enter, and the context menu all use this.
+fn activate_file(path: &Path) -> TreeAction {
+    if FolderTree::is_sql(path) {
+        TreeAction::LoadSql(path.to_path_buf())
+    } else {
+        TreeAction::OpenData(path.to_path_buf())
+    }
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
@@ -730,5 +740,21 @@ mod tests {
 
         tree.filter = "   ".into();
         assert_eq!(tree.row_count(&dir.0), 4);
+    }
+
+    #[test]
+    fn activating_sql_loads_it_and_activating_a_table_opens_it() {
+        match activate_file(Path::new("notes.sql")) {
+            TreeAction::LoadSql(path) => assert_eq!(path, PathBuf::from("notes.sql")),
+            other => panic!("expected LoadSql, got {other:?}"),
+        }
+        match activate_file(Path::new("rows.csv")) {
+            TreeAction::OpenData(path) => assert_eq!(path, PathBuf::from("rows.csv")),
+            other => panic!("expected OpenData, got {other:?}"),
+        }
+        match activate_file(Path::new("Q.SQL")) {
+            TreeAction::LoadSql(_) => {}
+            other => panic!("expected LoadSql, got {other:?}"),
+        }
     }
 }
