@@ -14,6 +14,7 @@ mod app;
 mod derive;
 mod describe;
 mod duck;
+mod highlight;
 mod jobs;
 mod theme;
 mod tree;
@@ -83,7 +84,10 @@ mod linux {
         }
 
         let mut dirs: Vec<PathBuf> = Vec::new();
-        push_dir_if_exists(&mut dirs, Path::new("/run/current-system/sw/share/nix-ld/lib"));
+        push_dir_if_exists(
+            &mut dirs,
+            Path::new("/run/current-system/sw/share/nix-ld/lib"),
+        );
         push_dir_if_exists(&mut dirs, Path::new("/run/opengl-driver/lib"));
         if let Some(home) = std::env::var_os("HOME") {
             push_dir_if_exists(&mut dirs, &PathBuf::from(home).join(".nix-profile/lib"));

@@ -9,6 +9,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::derive::{self, DerivedCol};
 use crate::duck::{self, Cell, QueryResult};
+use crate::highlight;
 use crate::jobs::{self, JobKind, JobOutput, LoadedFile, OpenOutcome, Runtime};
 use crate::theme;
 use crate::tree::{FolderTree, TreeAction};
@@ -56,6 +57,12 @@ pub struct ParqApp {
     /// After a derive toggle on the Profile tab, describe once the reopen finishes.
     describe_after_open: bool,
     sql: String,
+    /// Caret in `sql`, in characters. `None` inserts a column at the end.
+    sql_cursor: Option<egui::text::CCursorRange>,
+    /// A schema click opens the editor and moves the caret on the next frame.
+    focus_sql: bool,
+    /// Cached coloring for the SQL editor.
+    sql_paint: highlight::SqlPaint,
     /// Statements the user ran, oldest first.
     history: Vec<String>,
     editor_open: bool,
@@ -99,6 +106,9 @@ impl Default for ParqApp {
             derive_columns: false,
             describe_after_open: false,
             sql: String::new(),
+            sql_cursor: None,
+            focus_sql: false,
+            sql_paint: highlight::SqlPaint::default(),
             history: Vec::new(),
             editor_open: true,
             screen: Screen::Idle,
@@ -201,11 +211,34 @@ impl ParqApp {
         );
     }
 
+    /// Fill the editor with `SELECT * FROM` this file or folder. Does not run it.
+    fn use_select_star(&mut self, path: &std::path::Path) {
+        let relation = match crate::describe::relation_sql(path) {
+            Ok(sql) => sql,
+            Err(e) => {
+                self.fail_now(e.to_string());
+                return;
+            }
+        };
+        self.sql = derive::select_star_from(&relation, &[], self.preview_limit);
+        let end = self.sql.chars().count();
+        self.sql_cursor = Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end)));
+        self.editor_open = true;
+        self.focus_sql = true;
+        self.sort.clear();
+        self.error_banner = None;
+        self.tree.selected = Some(path.to_path_buf());
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        self.note_ready(format!("SELECT * FROM {name}"));
+    }
+
     fn load_sql_file(&mut self, path: PathBuf) {
         match std::fs::read_to_string(&path) {
             Ok(s) => {
                 self.tree.selected = Some(path.clone());
                 self.sql = s;
+                self.sql_cursor = None;
+                self.focus_sql = false;
                 self.note_ready(format!(
                     "loaded SQL · {}",
                     path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
@@ -340,6 +373,8 @@ impl ParqApp {
                 self.schema = schema;
                 self.derived = derived;
                 self.sql = sql;
+                self.sql_cursor = None;
+                self.focus_sql = false;
                 self.result = result;
                 self.profile = None;
                 self.profile_summary.clear();
@@ -400,7 +435,37 @@ impl ParqApp {
     fn sort_by_header(&mut self, column: String, shift: bool) {
         self.sort = next_sort(&self.sort, &column, shift);
         self.sql = sql_ordered(&self.sql, &self.sort, self.preview_limit);
+        self.sql_cursor = None;
+        self.focus_sql = false;
         self.execute_sql(self.show_file_total);
+    }
+
+    /// Drop the header sort, put the statement underneath back, and rerun it.
+    fn clear_header_sort(&mut self) {
+        if self.sort.is_empty() {
+            return;
+        }
+        self.sql = sql_without_sort(&self.sql, self.preview_limit);
+        self.sort.clear();
+        self.sql_cursor = None;
+        self.focus_sql = false;
+        self.grid_tab = GridTab::Data;
+        self.execute_sql(self.show_file_total);
+    }
+
+    /// Quote `name` and insert it at the saved caret. Opens the editor.
+    fn insert_column(&mut self, name: &str) {
+        let bounds = self.sql_cursor.map(|range| {
+            let [start, end] = range.sorted();
+            (start.index, end.index)
+        });
+        let (sql, index) = insert_ident(&self.sql, bounds, name);
+        self.sql = sql;
+        self.sql_cursor = Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
+            index,
+        )));
+        self.editor_open = true;
+        self.focus_sql = true;
     }
 
     fn apply_query(&mut self, r: QueryResult) {
@@ -569,6 +634,9 @@ impl eframe::App for ParqApp {
         }
         self.poll_jobs();
         self.take_drops(ctx);
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.tree.focus_filter();
+        }
         if matches!(self.screen, Screen::Loading { .. }) {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -727,11 +795,15 @@ impl eframe::App for ParqApp {
                         if FolderTree::is_tabular(p) {
                             self.sql =
                                 derive::select_star_from("data", &self.derived, self.preview_limit);
+                            self.sql_cursor = None;
+                            self.focus_sql = false;
                         }
                     }
                 }
                 if ui.button("Clear").clicked() {
                     self.sql.clear();
+                    self.sql_cursor = None;
+                    self.focus_sql = false;
                 }
                 if !self.history.is_empty() {
                     let combo = egui::ComboBox::from_id_salt("sql_history")
@@ -754,25 +826,50 @@ impl eframe::App for ParqApp {
             });
             if self.editor_open {
                 ui.add_space(4.0);
+                let mut paint = std::mem::take(&mut self.sql_paint);
+                let focus_sql = self.focus_sql;
+                let placed = self.sql_cursor;
+                let mut saved_cursor = None;
                 egui::ScrollArea::vertical()
                     .id_salt("sql_editor_scroll")
                     .auto_shrink([false, false])
                     .max_height(ui.available_height())
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.sql)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(6)
-                                .font(egui::TextStyle::Monospace)
-                                .frame(true)
-                                .hint_text("SELECT * FROM 'file.parquet' LIMIT 100"),
-                        );
+                        let mut layouter = |ui: &egui::Ui, text: &str, wrap: f32| {
+                            highlight::galley(&mut paint, ui, text, wrap)
+                        };
+                        let mut output = egui::TextEdit::multiline(&mut self.sql)
+                            .id(egui::Id::new("parqview_sql_editor"))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(6)
+                            .font(egui::TextStyle::Monospace)
+                            .frame(true)
+                            .hint_text("SELECT * FROM 'file.parquet' LIMIT 100")
+                            .layouter(&mut layouter)
+                            .show(ui);
+                        if focus_sql {
+                            output.response.request_focus();
+                            if let Some(range) = placed {
+                                output.state.cursor.set_char_range(Some(range));
+                            }
+                            output.state.store(ui.ctx(), output.response.id);
+                        } else if let Some(range) = output.cursor_range {
+                            saved_cursor = Some(range.as_ccursor_range());
+                        }
                     });
+                self.sql_paint = paint;
+                if focus_sql {
+                    self.focus_sql = false;
+                } else if let Some(range) = saved_cursor {
+                    self.sql_cursor = Some(range);
+                }
             }
         });
         if let Some(i) = restore_sql {
             if let Some(sql) = self.history.get(i) {
                 self.sql = sql.clone();
+                self.sql_cursor = None;
+                self.focus_sql = false;
             }
         }
 
@@ -804,6 +901,7 @@ impl eframe::App for ParqApp {
                             match act {
                                 TreeAction::OpenData(p) => self.open_data_file(p),
                                 TreeAction::LoadSql(p) => self.load_sql_file(p),
+                                TreeAction::SelectStar(p) => self.use_select_star(&p),
                             }
                         }
                     },
@@ -811,6 +909,7 @@ impl eframe::App for ParqApp {
             });
 
         // ── Right: schema ────────────────────────────────────────────────
+        let mut insert_name = None;
         if self.show_schema {
             egui::SidePanel::right("schema_panel")
                 .resizable(true)
@@ -854,21 +953,31 @@ impl eframe::App for ParqApp {
                                             self.derived.iter().find(|d| d.name == col_name);
 
                                         ui.horizontal(|ui| {
-                                            let lbl = ui.label(
-                                                egui::RichText::new(col_name)
-                                                    .strong()
-                                                    .color(theme::TEXT),
-                                            );
-                                            if let Some(d) = derived_col {
+                                            let tip = if let Some(d) = derived_col {
                                                 let num_badge =
                                                     if d.is_numeric() { " [num]" } else { "" };
-                                                lbl.on_hover_text(format!(
-                                                    "{}{}\nType: {}\nNote: {}",
+                                                format!(
+                                                    "Click to insert into the SQL editor\n{}{}\nType: {}\nNote: {}",
                                                     d.name,
                                                     num_badge,
                                                     d.data_type_label(),
                                                     d.note
-                                                ));
+                                                )
+                                            } else {
+                                                "Click to insert into the SQL editor".to_string()
+                                            };
+                                            let response = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(col_name)
+                                                            .strong()
+                                                            .color(theme::TEXT),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text(tip);
+                                            if response.clicked() {
+                                                insert_name = Some(col_name.to_string());
                                             }
 
                                             ui.with_layout(
@@ -900,6 +1009,9 @@ impl eframe::App for ParqApp {
                         });
                 });
         }
+        if let Some(name) = insert_name {
+            self.insert_column(&name);
+        }
 
         // ── Center: results (horizontal + vertical scroll) ───────────────
         let mut sort_col = None;
@@ -907,6 +1019,7 @@ impl eframe::App for ParqApp {
         let mut inspect = None;
         let mut close_inspector = false;
         let mut dismiss_banner = false;
+        let mut clear_sort = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -969,6 +1082,14 @@ impl eframe::App for ParqApp {
                             }
                             GridTab::Profile => self.run_describe(),
                         }
+                    }
+                    if !self.sort.is_empty()
+                        && ui
+                            .small_button("Clear sort")
+                            .on_hover_text("Remove the header sort and rerun the statement")
+                            .clicked()
+                    {
+                        clear_sort = true;
                     }
                     if ui
                         .small_button("Copy")
@@ -1238,6 +1359,9 @@ impl eframe::App for ParqApp {
         if let Some((column, shift)) = sort_col {
             self.sort_by_header(column, shift);
         }
+        if clear_sort {
+            self.clear_header_sort();
+        }
         if dismiss_banner {
             self.dismiss_error();
         }
@@ -1410,10 +1534,14 @@ fn cell_needs_drawer(cell: &Cell) -> bool {
         || (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2)
 }
 
-/// ORDER BY the full statement, then LIMIT. A trailing LIMIT is removed first
-/// so the sort is not applied to an already truncated page.
+/// ORDER BY the statement, then LIMIT. A trailing LIMIT is removed first so
+/// the sort is not applied to an already truncated page.
+///
+/// The ORDER BY stays on that statement. Wrapping it as
+/// `SELECT * FROM (SELECT open FROM data) ORDER BY "high"` hides every column
+/// the select list left out, and DuckDB then reports that column missing.
 fn sql_ordered(sql: &str, keys: &[SortKey], limit: u64) -> String {
-    let body = sort_body(sql);
+    let body = order_body(sql);
     if body.is_empty() || keys.is_empty() {
         return body.to_string();
     }
@@ -1425,7 +1553,7 @@ fn sql_ordered(sql: &str, keys: &[SortKey], limit: u64) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!("SELECT * FROM ({body}) AS pv_sort ORDER BY {order} LIMIT {limit}")
+    format!("{body} ORDER BY {order} LIMIT {limit}")
 }
 
 /// Statement with a trailing page limit removed, and with one of our own
@@ -1437,6 +1565,127 @@ fn sort_body(sql: &str) -> &str {
         None => trimmed,
     };
     peel_our_sort(core).unwrap_or(core)
+}
+
+/// [`sort_body`] with one trailing top-level `ORDER BY` removed, so a header
+/// click replaces the previous sort instead of stacking a second clause.
+fn order_body(sql: &str) -> &str {
+    strip_trailing_order(sort_body(sql))
+}
+
+fn strip_trailing_order(sql: &str) -> &str {
+    match trailing_order_cut(sql) {
+        Some(cut) => sql[..cut].trim(),
+        None => sql,
+    }
+}
+
+fn trailing_order_cut(sql: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    let mut cut = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' => {
+                quote = Some(bytes[i]);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ if depth == 0
+                && keyword_at(sql, i, "order")
+                && order_tail_is_only_order(&sql[i..]) =>
+            {
+                cut = Some(i);
+                i += 5;
+            }
+            _ => i += 1,
+        }
+    }
+    cut
+}
+
+/// True when `tail` is `ORDER BY ...` through the end of the statement.
+/// `SELECT order FROM data` is not, because `FROM` follows the word.
+fn order_tail_is_only_order(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let mut i = "order".len();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if !keyword_at(tail, i, "by") {
+        return false;
+    }
+    i += "by".len();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' => {
+                quote = Some(bytes[i]);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ if depth == 0 && is_clause_keyword(tail, i) => return false,
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+fn is_clause_keyword(sql: &str, index: usize) -> bool {
+    const WORDS: &[&str] = &[
+        "except",
+        "from",
+        "group",
+        "having",
+        "intersect",
+        "limit",
+        "offset",
+        "qualify",
+        "select",
+        "union",
+        "where",
+        "window",
+    ];
+    WORDS.iter().any(|word| keyword_at(sql, index, word))
 }
 
 fn peel_our_sort(sql: &str) -> Option<&str> {
@@ -1488,6 +1737,52 @@ fn peel_our_sort(sql: &str) -> Option<&str> {
 
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn ident_needs_space(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch.is_alphabetic() || matches!(ch, '_' | '"' | '\'')
+}
+
+/// Insert a quoted identifier at a character range. `cursor` is the selection
+/// in characters. `None` means the end of `sql`. The returned index is the
+/// caret, in characters, after the inserted name.
+fn insert_ident(sql: &str, cursor: Option<(usize, usize)>, name: &str) -> (String, usize) {
+    let ident = quote_ident(name);
+    let mut chars: Vec<char> = sql.chars().collect();
+    let len = chars.len();
+    let (start, end) = match cursor {
+        Some((anchor, head)) => (anchor.min(head).min(len), anchor.max(head).min(len)),
+        None => (len, len),
+    };
+    let pad_before = start > 0 && ident_needs_space(chars[start - 1]);
+    let pad_after = end < chars.len() && ident_needs_space(chars[end]);
+    let mut inserted = String::new();
+    if pad_before {
+        inserted.push(' ');
+    }
+    inserted.push_str(&ident);
+    if pad_after {
+        inserted.push(' ');
+    }
+    let inserted_chars: Vec<char> = inserted.chars().collect();
+    let caret = start + inserted_chars.len();
+    chars.splice(start..end, inserted_chars);
+    (chars.into_iter().collect(), caret)
+}
+
+/// Peel one header-sort wrapper and keep a page limit. A body that already
+/// ends in a top-level limit keeps it. Otherwise the preview limit is restored
+/// so clearing the sort does not read the whole file.
+fn sql_without_sort(sql: &str, limit: u64) -> String {
+    let body = order_body(sql).trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    if limit_cut(body).is_some() {
+        body.to_string()
+    } else {
+        format!("{body} LIMIT {limit}")
+    }
 }
 
 /// Byte index of a trailing top-level `LIMIT`/`OFFSET` clause, if the rest of
@@ -2052,6 +2347,88 @@ mod tests {
             sql_ordered("SELECT limit FROM data", &[key("limit", false)], 4)
                 .contains("SELECT limit FROM data")
         );
+
+        let narrowed = sql_ordered(
+            "SELECT open FROM data LIMIT 100",
+            &[key("high", false)],
+            100,
+        );
+        assert_eq!(
+            narrowed,
+            "SELECT open FROM data ORDER BY \"high\" ASC LIMIT 100"
+        );
+
+        let named_order = sql_ordered("SELECT order FROM data LIMIT 4", &[key("id", false)], 4);
+        assert!(
+            named_order.starts_with("SELECT order FROM data ORDER BY"),
+            "{named_order}"
+        );
+    }
+
+    #[test]
+    fn clicking_a_column_inserts_a_quoted_name_at_the_caret() {
+        let (sql, caret) = insert_ident("SELECT", None, "id");
+        assert_eq!(sql, "SELECT \"id\"");
+        assert_eq!(caret, sql.chars().count());
+
+        let (sql, caret) = insert_ident("", None, "id");
+        assert_eq!(sql, "\"id\"");
+        assert_eq!(caret, 4);
+
+        let (sql, caret) = insert_ident("SELECT foo FROM t", Some((7, 10)), "id");
+        assert_eq!(sql, "SELECT \"id\" FROM t");
+        assert_eq!(caret, 11);
+
+        let (sql, _) = insert_ident("SELECT", None, "a\"b");
+        assert_eq!(sql, "SELECT \"a\"\"b\"");
+
+        let (sql, caret) = insert_ident("SELECT FROM t", Some((7, 7)), "id");
+        assert_eq!(sql, "SELECT \"id\" FROM t");
+        assert_eq!(sql.chars().nth(caret), Some('F'));
+
+        let (sql, caret) = insert_ident("SELECT café", None, "id");
+        assert_eq!(sql, "SELECT café \"id\"");
+        assert_eq!(caret, sql.chars().count());
+
+        let (sql, _) = insert_ident("SELECT open, FROM data", Some((13, 13)), "high");
+        assert_eq!(sql, "SELECT open, \"high\" FROM data");
+    }
+
+    #[test]
+    fn select_star_quotes_a_hive_parquet_path() {
+        let path = std::path::Path::new(
+            r"F:\quantsys_lake\gold\bars\symbol=AAOI\timeframe=15m\obt.parquet",
+        );
+        let relation = crate::describe::relation_sql(path).unwrap();
+        let sql = derive::select_star_from(&relation, &[], 100);
+        assert_eq!(
+            sql,
+            "SELECT * FROM 'F:/quantsys_lake/gold/bars/symbol=AAOI/timeframe=15m/obt.parquet' LIMIT 100"
+        );
+    }
+
+    #[test]
+    fn clear_sort_peels_one_wrapper_and_keeps_a_page_limit() {
+        let page = "SELECT * FROM data LIMIT 100";
+        let sorted = sql_ordered(page, &[key("revenue", false), key("region", true)], 100);
+        assert_eq!(sorted.matches("ORDER BY").count(), 1, "{sorted}");
+        let cleared = sql_without_sort(&sorted, 100);
+        assert!(!cleared.contains("pv_sort"), "{cleared}");
+        assert!(!cleared.contains("ORDER BY"), "{cleared}");
+        assert_eq!(cleared, "SELECT * FROM data LIMIT 100");
+
+        let bare = sql_ordered("SELECT * FROM data", &[key("id", false)], 40);
+        assert_eq!(sql_without_sort(&bare, 40), "SELECT * FROM data LIMIT 40");
+
+        let inner_limit =
+            "SELECT * FROM (SELECT * FROM data LIMIT 5) AS pv_sort ORDER BY \"id\" ASC LIMIT 10";
+        assert_eq!(
+            sql_without_sort(inner_limit, 100),
+            "SELECT * FROM data LIMIT 5"
+        );
+
+        assert_eq!(sql_without_sort("   ", 10), "");
+        assert_eq!(sql_without_sort(";", 10), "");
     }
 
     #[test]

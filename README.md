@@ -14,10 +14,10 @@ Inspired by [Duckling](https://github.com/l1xnan/duckling) (browse data + SQL), 
 
 ## Features
 
-- **Folder tree** — only shows `.parquet` / `.csv` / `.tsv` / `.json` / `.jsonl` / `.sql` (+ dirs to navigate). Drag a file or folder onto the window.
-- **Schema panel** — column names + types (independent scroll)
-- **Results grid** — Data and Profile tabs. Describe keeps the preview. Click a column header to sort the whole result before the row limit; shift-click adds a secondary sort, and shift-clicking that column again goes ascending, descending, then off.
-- **SQL editor** — own scroll; Run / Ctrl+Enter; `.sql` files load into the editor. Recent statements stay in History. The editor can fold down to its toolbar.
+- **Folder tree** — only shows `.parquet` / `.csv` / `.tsv` / `.json` / `.jsonl` / `.sql` (+ dirs to navigate). Drag a file or folder onto the window. Right-click a file or folder and choose **Select *** to put `SELECT * FROM` that path in the editor. Ctrl+F (Cmd+F on macOS) focuses the name filter and selects its text. Escape clears that filter.
+- **Schema panel** — column names + types (independent scroll). Click a name to insert it into the SQL editor.
+- **Results grid** — Data and Profile tabs. Describe keeps the preview. Click a column header to sort the whole result before the row limit; shift-click adds a secondary sort, and shift-clicking that column again goes ascending, descending, then off. Clear sort removes that order and reruns the statement.
+- **SQL editor** — own scroll; keywords, strings, numbers, and comments are colored. Run / Ctrl+Enter; `.sql` files load into the editor. Recent statements stay in History. The editor can fold down to its toolbar.
 - **Wayland-first** (set `PARQVIEW_X11=1` only if you need X11 fallback)
 - Dark aesthetic polish (accent panels, floating scrollbars)
 

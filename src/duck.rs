@@ -3,6 +3,7 @@
 //! Each thread keeps one interactive `duckdb -json` process. `query_json` writes
 //! SQL to that process, so a view created by one call is still there for the next.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -269,9 +270,103 @@ fn json_cell(v: &Value) -> Cell {
         Value::Null => Cell::Null,
         Value::Bool(b) => Cell::Bool(*b),
         Value::Number(n) => Cell::Number(n.to_string()),
+        // Bare NaN / Infinity are rewritten into these strings before parse.
+        // A quoted JSON string "NaN" does not use the prefix and stays text.
+        Value::String(s) if s == NONFINITE_NAN => Cell::Number("NaN".into()),
+        Value::String(s) if s == NONFINITE_INF => Cell::Number("Infinity".into()),
+        Value::String(s) if s == NONFINITE_NEG_INF => Cell::Number("-Infinity".into()),
         Value::String(s) => Cell::Text(s.clone()),
         other => Cell::Text(other.to_string()),
     }
+}
+
+const NONFINITE_NAN: &str = "\u{1}NaN";
+const NONFINITE_INF: &str = "\u{1}Infinity";
+const NONFINITE_NEG_INF: &str = "\u{1}-Infinity";
+
+/// Parse one DuckDB `-json` value.
+///
+/// DuckDB emits bare `NaN`, `Infinity`, and `-Infinity`. Those are not JSON.
+/// They become numbers in the grid. A JSON string `"NaN"` is left as text.
+fn parse_duckdb_json(text: &str) -> Result<Value> {
+    let normalized = normalize_nonfinite_json(text);
+    serde_json::from_str(normalized.as_ref()).with_context(|| format!("parse duckdb JSON:\n{text}"))
+}
+
+fn normalize_nonfinite_json(text: &str) -> Cow<'_, str> {
+    if !text.contains("NaN") && !text.contains("Infinity") {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut last = 0;
+    let mut i = 0;
+    let mut in_str = false;
+    let mut changed = false;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if let Some((len, replacement)) = nonfinite_at(bytes, i) {
+            changed = true;
+            out.push_str(&text[last..i]);
+            out.push_str(replacement);
+            i += len;
+            last = i;
+            continue;
+        }
+        i += 1;
+    }
+    if !changed {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[last..]);
+    Cow::Owned(out)
+}
+
+fn nonfinite_at(bytes: &[u8], i: usize) -> Option<(usize, &'static str)> {
+    if i > 0 && is_json_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    if bytes[i] == b'-' {
+        let rest = i + 1;
+        if token_at(bytes, rest, b"Infinity") {
+            return Some((1 + "Infinity".len(), "\"\\u0001-Infinity\""));
+        }
+        return None;
+    }
+    if token_at(bytes, i, b"Infinity") {
+        return Some(("Infinity".len(), "\"\\u0001Infinity\""));
+    }
+    if token_at(bytes, i, b"NaN") {
+        return Some((3, "\"\\u0001NaN\""));
+    }
+    None
+}
+
+fn token_at(bytes: &[u8], i: usize, word: &[u8]) -> bool {
+    let end = i + word.len();
+    if end > bytes.len() || &bytes[i..end] != word {
+        return false;
+    }
+    end == bytes.len() || !is_json_ident_byte(bytes[end])
+}
+
+fn is_json_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn infer_types(columns: &[String], rows: &[Vec<Cell>]) -> Vec<String> {
@@ -492,8 +587,7 @@ impl DuckSession {
         if line.is_empty() {
             return Ok(empty_result(sql, elapsed_ms));
         }
-        let val: Value =
-            serde_json::from_str(&line).with_context(|| format!("parse duckdb JSON:\n{line}"))?;
+        let val: Value = parse_duckdb_json(&line)?;
         let arr = match val {
             Value::Array(a) => a,
             other => bail!("expected JSON array from duckdb, got {other}"),
@@ -862,7 +956,7 @@ fn empty_result(sql: &str, elapsed_ms: u128) -> QueryResult {
 /// Names and DuckDB types in DESCRIBE order. Used when a query returns no rows,
 /// so JSON key order cannot be observed.
 fn columns_from_describe_json(stdout: &str) -> (Vec<String>, Vec<String>) {
-    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(stdout.trim()) else {
+    let Ok(Value::Array(arr)) = parse_duckdb_json(stdout.trim()) else {
         return (vec![], vec![]);
     };
     let mut cols = Vec::new();
@@ -1202,6 +1296,54 @@ mod tests {
     }
 
     #[test]
+    fn duckdb_nan_and_infinity_stay_numbers_and_quoted_nan_stays_text() {
+        let line = r#"[{"timestamp_ns":"2004-01-23 14:35:00","open":0.794643,"high":0.8025,"sma20":NaN,"wma20":NaN,"note":"NaN","label":"NaN is text","pos":Infinity,"neg":-Infinity,"pool":"InfinityPool"}]"#;
+        let val = parse_duckdb_json(line).expect("non-finite JSON");
+        let Value::Array(arr) = val else {
+            panic!("expected array");
+        };
+        let (columns, rows) = columns_and_rows(&arr).unwrap();
+        let types = infer_types(&columns, &rows);
+        let result = QueryResult {
+            columns,
+            types,
+            rows,
+            ..Default::default()
+        };
+        let row = &result.rows[0];
+        assert_eq!(result.get(row, "open"), Some("0.794643"));
+        assert_eq!(result.get(row, "sma20"), Some("NaN"));
+        assert_eq!(result.get(row, "wma20"), Some("NaN"));
+        assert_eq!(result.get(row, "note"), Some("NaN"));
+        assert_eq!(result.get(row, "label"), Some("NaN is text"));
+        assert_eq!(result.get(row, "pos"), Some("Infinity"));
+        assert_eq!(result.get(row, "neg"), Some("-Infinity"));
+        assert_eq!(result.get(row, "pool"), Some("InfinityPool"));
+        assert_eq!(
+            result.cell(row, "sma20").cloned(),
+            Some(Cell::Number("NaN".into()))
+        );
+        assert_eq!(
+            result.cell(row, "note").cloned(),
+            Some(Cell::Text("NaN".into()))
+        );
+        assert_eq!(
+            result.cell(row, "pos").cloned(),
+            Some(Cell::Number("Infinity".into()))
+        );
+        assert_eq!(
+            result.cell(row, "neg").cloned(),
+            Some(Cell::Number("-Infinity".into()))
+        );
+        let sma = result.columns.iter().position(|c| c == "sma20").unwrap();
+        let note = result.columns.iter().position(|c| c == "note").unwrap();
+        assert!(result.column_is_numeric(sma));
+        assert!(!result.column_is_numeric(note));
+        assert_eq!(result.types[sma], "DOUBLE");
+        assert_eq!(result.types[note], "VARCHAR");
+    }
+
+    #[test]
     fn json_object_keeps_key_order_and_nulls() {
         let val: Value =
             serde_json::from_str(r#"[{"b":2,"a":1,"z":null,"empty":"","flag":true}]"#).unwrap();
@@ -1300,6 +1442,69 @@ mod tests {
             r.types[1].to_ascii_uppercase().contains("VARCHAR"),
             "a type {}",
             r.types[1]
+        );
+    }
+
+    #[test]
+    fn duckdb_json_mode_nan_round_trips() {
+        if Command::new(duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let r = query_json(
+            "SELECT 'NaN'::DOUBLE AS nan, 'Infinity'::DOUBLE AS pos, '-Infinity'::DOUBLE AS neg, 1.25::DOUBLE AS ok, 'NaN' AS text",
+        )
+        .expect("non-finite doubles");
+        let row = &r.rows[0];
+        assert_eq!(
+            r.cell(row, "nan").cloned(),
+            Some(Cell::Number("NaN".into()))
+        );
+        assert_eq!(
+            r.cell(row, "pos").cloned(),
+            Some(Cell::Number("Infinity".into()))
+        );
+        assert_eq!(
+            r.cell(row, "neg").cloned(),
+            Some(Cell::Number("-Infinity".into()))
+        );
+        assert_eq!(r.get(row, "ok"), Some("1.25"));
+        assert_eq!(r.cell(row, "text").cloned(), Some(Cell::Text("NaN".into())));
+        let nan = r.columns.iter().position(|c| c == "nan").unwrap();
+        assert!(r.column_is_numeric(nan));
+    }
+
+    #[test]
+    fn aapl_5m_preview_parses_nan_indicators() {
+        let path = std::path::Path::new(
+            r"F:\quantsys_lake\gold\bars\symbol=AAPL\timeframe=5m\obt.parquet",
+        );
+        if !path.is_file()
+            || Command::new(duckdb_bin())
+                .arg("--version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+        let sql = format!("SELECT * FROM {} LIMIT 100", path_sql(path));
+        let r = query_json(&sql).expect("AAPL 5m preview");
+        assert_eq!(r.rows.len(), 100, "rows {}", r.rows.len());
+        let row = &r.rows[0];
+        let open = r.get(row, "open").expect("open");
+        assert!(open.parse::<f64>().is_ok(), "{open}");
+        assert_eq!(
+            r.cell(row, "sma20").cloned(),
+            Some(Cell::Number("NaN".into()))
+        );
+        let sma = r.columns.iter().position(|c| c == "sma20").unwrap();
+        assert!(
+            r.column_is_numeric(sma),
+            "sma20 type {:?}",
+            r.types.get(sma)
         );
     }
 

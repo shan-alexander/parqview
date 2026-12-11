@@ -13,6 +13,8 @@ pub const TEXT: Color32 = Color32::from_rgb(230, 234, 242);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(140, 150, 168);
 pub const OK: Color32 = Color32::from_rgb(110, 200, 140);
 pub const ERR: Color32 = Color32::from_rgb(255, 120, 120);
+pub const SQL_STRING: Color32 = Color32::from_rgb(232, 184, 122);
+pub const SQL_NUMBER: Color32 = Color32::from_rgb(196, 168, 255);
 
 pub fn apply_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
@@ -66,10 +68,5 @@ pub fn panel_frame() -> egui::Frame {
 }
 
 pub fn section_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .strong()
-            .color(ACCENT)
-            .size(13.0),
-    );
+    ui.label(egui::RichText::new(text).strong().color(ACCENT).size(13.0));
 }

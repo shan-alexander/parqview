@@ -25,6 +25,8 @@ pub enum TreeAction {
     OpenData(PathBuf),
     /// Load SQL into editor (context menu only).
     LoadSql(PathBuf),
+    /// Put `SELECT * FROM` this file or folder into the editor.
+    SelectStar(PathBuf),
 }
 
 #[derive(Default)]
@@ -36,6 +38,8 @@ pub struct FolderTree {
     pub error: Option<String>,
     /// Case-insensitive substring. Blank shows every entry.
     filter: String,
+    /// Set by the find shortcut. The next draw focuses the filter and selects its text.
+    focus_filter: bool,
     /// Row to bring into view after a key press. Cleared once painted.
     scroll_to: Option<usize>,
 }
@@ -67,6 +71,10 @@ pub fn path_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
 }
 
 impl FolderTree {
+    pub fn focus_filter(&mut self) {
+        self.focus_filter = true;
+    }
+
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = Some(root.clone());
         self.expanded.clear();
@@ -255,19 +263,46 @@ impl FolderTree {
         ui.separator();
 
         let mut filter_focused = false;
+        let filter_id = egui::Id::new("parqview_tree_filter");
         ui.horizontal(|ui| {
+            if ui.memory(|mem| mem.has_focus(filter_id))
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.filter.clear();
+            }
             let width = if self.filter.trim().is_empty() {
                 ui.available_width()
             } else {
                 (ui.available_width() - 28.0).max(40.0)
             };
-            filter_focused = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter names")
-                        .desired_width(width),
-                )
-                .has_focus();
+            let mut output = egui::TextEdit::singleline(&mut self.filter)
+                .id(filter_id)
+                .hint_text("Filter names")
+                .desired_width(width)
+                .show(ui);
+            let find = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::F,
+            ));
+            output.response = output
+                .response
+                .on_hover_text(format!("{find} focuses the filter. Escape clears it."));
+            if self.focus_filter {
+                output.response.request_focus();
+                let end = self.filter.chars().count();
+                output
+                    .state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(end),
+                    )));
+                output.state.store(ui.ctx(), output.response.id);
+                self.focus_filter = false;
+                filter_focused = true;
+            } else {
+                filter_focused = output.response.has_focus();
+            }
             if !self.filter.is_empty()
                 && ui.small_button("×").on_hover_text("Clear filter").clicked()
             {
@@ -759,6 +794,15 @@ impl FolderTree {
                         action = Some(TreeAction::OpenData(row.path.clone()));
                         ui.close_menu();
                     }
+                    if ui
+                        .button("Select *")
+                        .on_hover_text("Put SELECT * FROM this folder into the editor")
+                        .clicked()
+                    {
+                        self.selected = Some(row.path.clone());
+                        action = Some(TreeAction::SelectStar(row.path.clone()));
+                        ui.close_menu();
+                    }
                 });
             });
         } else {
@@ -799,6 +843,15 @@ impl FolderTree {
                         if ui.button("Open").clicked() {
                             self.selected = Some(row.path.clone());
                             action = Some(activate_file(&row.path));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("Select *")
+                            .on_hover_text("Put SELECT * FROM this file into the editor")
+                            .clicked()
+                        {
+                            self.selected = Some(row.path.clone());
+                            action = Some(TreeAction::SelectStar(row.path.clone()));
                             ui.close_menu();
                         }
                     });
