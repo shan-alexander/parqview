@@ -44,6 +44,8 @@ pub struct ParqApp {
     keep_file_total: bool,
     /// Header sort currently applied to `sql`. Cleared when the user runs their own SQL.
     sort: Option<ColumnSort>,
+    /// Long or JSON cell opened from the grid.
+    inspector: Option<Inspector>,
     show_schema: bool,
     theme_applied: bool,
     /// `None` until the worker reports. Avoids a false "missing" flash at startup.
@@ -68,6 +70,7 @@ impl Default for ParqApp {
             show_file_total: false,
             keep_file_total: false,
             sort: None,
+            inspector: None,
             show_schema: true,
             theme_applied: false,
             duckdb_version: None,
@@ -157,6 +160,7 @@ impl ParqApp {
                 self.show_file_total = true;
                 self.keep_file_total = true;
                 self.sort = None;
+                self.inspector = None;
                 if let Some(message) = error {
                     self.screen = Screen::Failed { message };
                 } else {
@@ -203,6 +207,7 @@ impl ParqApp {
         if !self.keep_file_total {
             self.show_file_total = false;
         }
+        self.inspector = None;
         self.screen = Screen::Ready { status };
     }
 
@@ -223,6 +228,7 @@ impl ParqApp {
         self.result = Some(r);
         self.show_file_total = false;
         self.sort = None;
+        self.inspector = None;
         self.screen = Screen::Ready { status };
     }
 
@@ -597,6 +603,8 @@ impl eframe::App for ParqApp {
         // ── Center: results (horizontal + vertical scroll) ───────────────
         let mut sort_col = None;
         let mut copied = None;
+        let mut inspect = None;
+        let mut close_inspector = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -680,7 +688,8 @@ impl eframe::App for ParqApp {
                     .collect();
                 let cols = &result.columns;
                 let rows = &result.rows;
-                let avail_h = ui.available_height().max(120.0);
+                let drawer_h = if self.inspector.is_some() { 176.0 } else { 0.0 };
+                let avail_h = (ui.available_height() - drawer_h).max(80.0);
                 let col_w = 140.0_f32;
                 let index_w = 52.0_f32;
                 let table_w = index_w + (cols.len() as f32) * col_w;
@@ -787,8 +796,19 @@ impl eframe::App for ParqApp {
                                             } else {
                                                 ui.add(label)
                                             };
+                                            let open_drawer = cell_needs_drawer(cell);
                                             if response.clicked() {
                                                 copied = Some(cell_copy_text(cell));
+                                                if open_drawer {
+                                                    inspect = Some(Inspector {
+                                                        title: format!(
+                                                            "row {} · {}",
+                                                            r + 1,
+                                                            cols[col_i]
+                                                        ),
+                                                        body: cell_hover(cell).into_owned(),
+                                                    });
+                                                }
                                             }
                                             response.on_hover_ui(|ui| {
                                                 ui.label(
@@ -796,9 +816,13 @@ impl eframe::App for ParqApp {
                                                         .monospace(),
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new("Click to copy")
-                                                        .small()
-                                                        .color(theme::TEXT_MUTED),
+                                                    egui::RichText::new(if open_drawer {
+                                                        "Click to copy and inspect"
+                                                    } else {
+                                                        "Click to copy"
+                                                    })
+                                                    .small()
+                                                    .color(theme::TEXT_MUTED),
                                                 );
                                             });
                                         });
@@ -806,7 +830,47 @@ impl eframe::App for ParqApp {
                                 });
                             });
                     });
+                let shown = inspect
+                    .clone()
+                    .or_else(|| self.inspector.clone());
+                if let Some(ins) = shown {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(theme::BG_RAISED)
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&ins.title)
+                                        .strong()
+                                        .color(theme::ACCENT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Close").clicked() {
+                                            close_inspector = true;
+                                        }
+                                    },
+                                );
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt("cell_inspector")
+                                .max_height(120.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new(&ins.body).monospace());
+                                });
+                        });
+                }
             });
+        if close_inspector {
+            self.inspector = None;
+        }
+        if let Some(ins) = inspect {
+            self.inspector = Some(ins);
+        }
         if let Some(text) = copied {
             let note = format!("copied {}", preview_line(&text));
             ctx.copy_text(text);
@@ -821,6 +885,25 @@ impl eframe::App for ParqApp {
 struct ColumnSort {
     column: String,
     descending: bool,
+}
+
+#[derive(Clone)]
+struct Inspector {
+    title: String,
+    body: String,
+}
+
+/// Long text and JSON objects or arrays open the inspector. Short scalars do not.
+fn cell_needs_drawer(cell: &Cell) -> bool {
+    let Some(text) = cell.as_str() else {
+        return false;
+    };
+    if text.contains('\n') || text.chars().count() > 120 {
+        return true;
+    }
+    let trimmed = text.trim();
+    (trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() >= 2)
+        || (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2)
 }
 
 /// ORDER BY the full statement, then LIMIT. A trailing LIMIT is removed first
@@ -1199,6 +1282,20 @@ mod tests {
         let sql = sql.canonicalize().unwrap_or(sql);
         assert!(loaded.open_data.is_none());
         assert_eq!(loaded.load_sql.as_deref(), Some(sql.as_path()));
+    }
+
+    #[test]
+    fn long_json_opens_the_inspector_and_short_text_does_not() {
+        assert!(!cell_needs_drawer(&Cell::Null));
+        assert!(!cell_needs_drawer(&Cell::Text("hello".into())));
+        assert!(!cell_needs_drawer(&Cell::Number("42".into())));
+        assert!(cell_needs_drawer(&Cell::Text("{\"a\":1}".into())));
+        assert!(cell_needs_drawer(&Cell::Text("[1, 2]".into())));
+        let long = "x".repeat(121);
+        assert!(cell_needs_drawer(&Cell::Text(long)));
+        assert!(cell_needs_drawer(&Cell::Text("line\nline".into())));
+        let pretty = duck::pretty_json_text("{\"a\":1}");
+        assert!(pretty.contains('\n'), "{pretty}");
     }
 
     #[test]
