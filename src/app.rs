@@ -658,6 +658,9 @@ impl eframe::App for ParqApp {
                 }
 
                 let text_height = egui::TextStyle::Body.resolve(ui.style()).size + 6.0;
+                let numeric: Vec<bool> = (0..result.columns.len())
+                    .map(|i| result.column_is_numeric(i))
+                    .collect();
                 let cols = result.columns.clone();
                 let rows = result.rows.clone();
                 let avail_h = ui.available_height().max(120.0);
@@ -699,18 +702,27 @@ impl eframe::App for ParqApp {
                             .body(|body| {
                                 body.rows(text_height, rows.len(), |mut row| {
                                     let r = row.index();
-                                    for cell in &rows[r] {
+                                    for (col_i, cell) in rows[r].iter().enumerate() {
                                         row.col(|ui| {
                                             let (display, color, hover) = cell_face(cell);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(display)
-                                                        .color(color)
-                                                        .monospace(),
-                                                )
-                                                .truncate(),
+                                            let label = egui::Label::new(
+                                                egui::RichText::new(display)
+                                                    .color(color)
+                                                    .monospace(),
                                             )
-                                            .on_hover_text(hover);
+                                            .truncate();
+                                            let response = if numeric[col_i] {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| ui.add(label),
+                                                )
+                                                .inner
+                                            } else {
+                                                ui.add(label)
+                                            };
+                                            response.on_hover_text(hover);
                                         });
                                     }
                                 });

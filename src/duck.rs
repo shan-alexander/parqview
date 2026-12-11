@@ -354,6 +354,39 @@ impl QueryResult {
     pub fn get_u64(&self, row: &[Cell], col: &str) -> Option<u64> {
         self.get(row, col)?.parse().ok()
     }
+
+    /// True when this column should be drawn right-aligned.
+    ///
+    /// A declared SQL type wins. Otherwise a column of only numbers (and nulls)
+    /// counts as numeric.
+    pub fn column_is_numeric(&self, index: usize) -> bool {
+        if let Some(ty) = self.types.get(index) {
+            if !ty.is_empty() {
+                return is_numeric_sql_type(ty);
+            }
+        }
+        let mut saw_number = false;
+        for row in &self.rows {
+            match row.get(index) {
+                Some(Cell::Number(_)) => saw_number = true,
+                Some(Cell::Null) => {}
+                Some(_) => return false,
+                None => {}
+            }
+        }
+        saw_number
+    }
+}
+
+fn is_numeric_sql_type(dtype: &str) -> bool {
+    let d = dtype.to_ascii_lowercase();
+    d.contains("int")
+        || d.contains("float")
+        || d.contains("double")
+        || d.contains("decimal")
+        || d.contains("numeric")
+        || d.contains("hugeint")
+        || d == "real"
 }
 
 /// Names and DuckDB types in DESCRIBE order. Used when a query returns no rows,
@@ -586,6 +619,49 @@ mod tests {
         assert_eq!(r.to_tsv(), "a\tb\n\t\n");
         assert_eq!(r.get(&r.rows[0], "a"), None);
         assert_eq!(r.get(&r.rows[0], "b"), Some(""));
+    }
+
+    #[test]
+    fn column_is_numeric_prefers_declared_type() {
+        let r = QueryResult {
+            columns: vec![
+                "n".into(),
+                "s".into(),
+                "inferred".into(),
+                "text".into(),
+                "empty".into(),
+            ],
+            types: vec![
+                "INTEGER".into(),
+                "VARCHAR".into(),
+                String::new(),
+                String::new(),
+                "DOUBLE".into(),
+            ],
+            rows: vec![
+                vec![
+                    Cell::Number("1".into()),
+                    Cell::Text("a".into()),
+                    Cell::Number("2".into()),
+                    Cell::Text("x".into()),
+                    Cell::Null,
+                ],
+                vec![
+                    Cell::Null,
+                    Cell::Number("9".into()),
+                    Cell::Null,
+                    Cell::Number("3".into()),
+                    Cell::Null,
+                ],
+            ],
+            ..Default::default()
+        };
+        assert!(r.column_is_numeric(0));
+        assert!(!r.column_is_numeric(1));
+        assert!(r.column_is_numeric(2));
+        assert!(!r.column_is_numeric(3));
+        assert!(r.column_is_numeric(4));
+        assert!(!r.column_is_numeric(99));
     }
 
     #[test]
