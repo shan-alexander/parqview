@@ -1,15 +1,27 @@
 //! Main egui application — folder tree + schema + results + SQL, independent scrolls.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 use crate::derive::{self, DerivedCol};
 use crate::duck::{self, QueryResult};
-use crate::jobs::{self, OpenOutcome};
+use crate::jobs::{self, JobKind, JobOutput, LoadedFile, OpenOutcome, Runtime};
 use crate::theme;
 use crate::tree::{FolderTree, TreeAction};
+
+const IDLE_HINT: &str = "Open a folder · parquet · csv · json · jsonl · sql";
+
+/// What the status bar is showing. Data (`result`, `schema`) stays put while loading.
+#[derive(Debug)]
+enum Screen {
+    Idle,
+    Loading { label: String },
+    Ready { status: String },
+    Failed { message: String },
+}
 
 pub struct ParqApp {
     tree: FolderTree,
@@ -20,13 +32,16 @@ pub struct ParqApp {
     /// Ethereal derived columns for the open data file.
     derived: Vec<DerivedCol>,
     sql: String,
-    error: Option<String>,
-    status: String,
+    screen: Screen,
+    /// Job id the status bar is waiting on. Older results are ignored.
+    inflight: Option<u64>,
+    runtime: Runtime,
     preview_limit: u64,
     show_schema: bool,
     theme_applied: bool,
-    clipboard_flash: Option<String>,
+    /// `None` until the worker reports. Avoids a false "missing" flash at startup.
     duckdb_version: Option<String>,
+    duckdb_checked: bool,
 }
 
 impl Default for ParqApp {
@@ -39,13 +54,14 @@ impl Default for ParqApp {
             result: None,
             derived: Vec::new(),
             sql: String::new(),
-            error: None,
-            status: "Open a folder · parquet · csv · json · jsonl · sql".into(),
+            screen: Screen::Idle,
+            inflight: None,
+            runtime: Runtime::spawn(),
             preview_limit: 100,
             show_schema: true,
             theme_applied: false,
-            clipboard_flash: None,
-            duckdb_version: duck::check_duckdb_version().ok(),
+            duckdb_version: None,
+            duckdb_checked: false,
         }
     }
 }
@@ -89,39 +105,54 @@ impl ParqApp {
     }
 
     fn load_sql_file(&mut self, path: PathBuf) {
-        self.error = None;
         match std::fs::read_to_string(&path) {
             Ok(s) => {
                 self.tree.selected = Some(path.clone());
                 self.sql = s;
-                self.status = format!(
+                self.note_ready(format!(
                     "loaded SQL · {}",
                     path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-                );
+                ));
             }
-            Err(e) => self.error = Some(format!("read sql: {e}")),
+            Err(e) => self.note_failed(format!("read sql: {e}")),
         }
     }
 
     fn open_data_file(&mut self, path: PathBuf) {
-        self.apply_open(jobs::open_file(path, self.preview_limit));
+        if !path.exists() {
+            self.fail_now(format!("not found: {}", path.display()));
+            return;
+        }
+        if !FolderTree::is_tabular(&path) {
+            self.fail_now(format!(
+                "unsupported type (want parquet/csv/json/jsonl): {}",
+                path.display()
+            ));
+            return;
+        }
+        self.tree.selected = Some(path.clone());
+        self.start_job(JobKind::Open {
+            path,
+            preview_limit: self.preview_limit,
+        });
     }
 
     fn apply_open(&mut self, outcome: OpenOutcome) {
         match outcome {
             OpenOutcome::Rejected { message } => {
-                self.error = Some(message);
+                self.screen = Screen::Failed { message };
             }
-            OpenOutcome::Loaded {
-                path,
-                total_rows,
-                schema,
-                derived,
-                sql,
-                result,
-                status,
-                error,
-            } => {
+            OpenOutcome::Loaded(loaded) => {
+                let LoadedFile {
+                    path,
+                    total_rows,
+                    schema,
+                    derived,
+                    sql,
+                    result,
+                    status,
+                    error,
+                } = *loaded;
                 self.open_path = Some(path.clone());
                 self.tree.selected = Some(path);
                 self.total_rows = total_rows;
@@ -129,70 +160,128 @@ impl ParqApp {
                 self.derived = derived;
                 self.sql = sql;
                 self.result = result;
-                self.status = status;
-                self.error = error;
+                if let Some(message) = error {
+                    self.screen = Screen::Failed { message };
+                } else {
+                    self.screen = Screen::Ready { status };
+                }
             }
         }
     }
 
     fn run_sql(&mut self) {
-        self.error = None;
-        let sql = self.sql.trim();
+        let sql = self.sql.trim().to_string();
         if sql.is_empty() {
-            self.error = Some("SQL is empty".into());
+            self.fail_now("SQL is empty".into());
             return;
         }
-        match jobs::run_sql(sql) {
-            Ok(r) => self.apply_query(r),
-            Err(message) => self.error = Some(message),
-        }
+        self.start_job(JobKind::Sql { sql });
     }
 
     fn apply_query(&mut self, r: QueryResult) {
-        self.status = format!(
+        let status = format!(
             "✓ query  ·  {} cols  ·  {} rows  ·  {} ms",
             r.columns.len(),
             r.rows.len(),
             r.elapsed_ms
         );
         self.result = Some(r);
+        self.screen = Screen::Ready { status };
     }
 
     fn run_describe(&mut self) {
-        self.error = None;
         let Some(path) = self.open_path.clone() else {
-            self.error = Some("open a data file first (parquet/csv/json/jsonl)".into());
+            self.fail_now("open a data file first (parquet/csv/json/jsonl)".into());
             return;
         };
         if !FolderTree::is_tabular(&path) {
-            self.error = Some("Describe table needs a tabular file open".into());
+            self.fail_now("Describe table needs a tabular file open".into());
             return;
         }
-        self.status = "running intelligent describe…".into();
-        match jobs::run_describe(&path) {
-            Ok((r, summary)) => self.apply_describe(r, summary),
-            Err(message) => self.error = Some(message),
-        }
+        self.start_job(JobKind::Describe { path });
     }
 
     fn apply_describe(&mut self, r: QueryResult, summary: String) {
-        self.status = format!("✓ {summary}  ·  {} ms", r.elapsed_ms);
+        let status = format!("✓ {summary}  ·  {} ms", r.elapsed_ms);
         self.result = Some(r);
+        self.screen = Screen::Ready { status };
     }
 
     fn copy_results(&mut self, ctx: &egui::Context) {
         let Some(r) = &self.result else {
-            self.error = Some("no results to copy".into());
+            self.note_failed("no results to copy".into());
             return;
         };
-        let tsv = r.to_tsv();
-        ctx.copy_text(tsv);
-        self.clipboard_flash = Some(format!(
+        let status = format!(
             "copied {}×{} TSV to clipboard",
             r.columns.len(),
             r.rows.len()
-        ));
-        self.status = self.clipboard_flash.clone().unwrap_or_default();
+        );
+        ctx.copy_text(r.to_tsv());
+        self.note_ready(status);
+    }
+
+    fn start_job(&mut self, kind: JobKind) {
+        let (id, label) = self.runtime.submit(kind);
+        self.inflight = Some(id);
+        self.screen = Screen::Loading { label };
+    }
+
+    /// Show `message` and drop any in-flight DuckDB work so it cannot overwrite it.
+    fn fail_now(&mut self, message: String) {
+        self.runtime.cancel();
+        self.inflight = None;
+        self.screen = Screen::Failed { message };
+    }
+
+    fn note_ready(&mut self, status: String) {
+        if self.inflight.is_none() {
+            self.screen = Screen::Ready { status };
+        }
+    }
+
+    fn note_failed(&mut self, message: String) {
+        if self.inflight.is_none() {
+            self.screen = Screen::Failed { message };
+        }
+    }
+
+    fn poll_jobs(&mut self) {
+        loop {
+            match self.runtime.try_recv() {
+                Ok(jobs::JobEvent::Version(result)) => {
+                    self.duckdb_checked = true;
+                    self.duckdb_version = result.ok();
+                }
+                Ok(jobs::JobEvent::Done { id, output }) => {
+                    if self.inflight != Some(id) {
+                        continue;
+                    }
+                    self.inflight = None;
+                    self.apply_output(output);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn apply_output(&mut self, output: JobOutput) {
+        match output {
+            JobOutput::Open(outcome) => self.apply_open(outcome),
+            JobOutput::Sql(Ok(result)) => self.apply_query(result),
+            JobOutput::Sql(Err(message)) => self.screen = Screen::Failed { message },
+            JobOutput::Describe(Ok((result, summary))) => self.apply_describe(result, summary),
+            JobOutput::Describe(Err(message)) => self.screen = Screen::Failed { message },
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_until_settled(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while self.inflight.is_some() && std::time::Instant::now() < deadline {
+            self.poll_jobs();
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -201,6 +290,10 @@ impl eframe::App for ParqApp {
         if !self.theme_applied {
             theme::apply_theme(ctx);
             self.theme_applied = true;
+        }
+        self.poll_jobs();
+        if matches!(self.screen, Screen::Loading { .. }) {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         // ── Top bar ──────────────────────────────────────────────────────
@@ -238,13 +331,19 @@ impl eframe::App for ParqApp {
                                     .color(theme::OK),
                             )
                             .on_hover_text("DuckDB CLI is available on PATH");
-                        } else {
+                        } else if self.duckdb_checked {
                             ui.label(
                                 egui::RichText::new("⚠️ DuckDB missing")
                                     .small()
                                     .color(theme::ERR),
                             )
                             .on_hover_text("DuckDB CLI not found on PATH!\nInstall DuckDB:\n• macOS: brew install duckdb\n• Windows: winget install DuckDB.DuckDB\n• Linux: nix-env -iA nixpkgs.duckdb / apt install duckdb");
+                        } else {
+                            ui.label(
+                                egui::RichText::new("checking duckdb…")
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            );
                         }
                     });
                 });
@@ -260,11 +359,19 @@ impl eframe::App for ParqApp {
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(err) = &self.error {
-                        ui.colored_label(theme::ERR, format!("✗ {err}"));
-                    } else {
-                        ui.colored_label(theme::OK, &self.status);
+                ui.horizontal(|ui| match &self.screen {
+                    Screen::Idle => {
+                        ui.colored_label(theme::TEXT_MUTED, IDLE_HINT);
+                    }
+                    Screen::Loading { label } => {
+                        ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
+                        ui.colored_label(theme::ACCENT, label);
+                    }
+                    Screen::Ready { status } => {
+                        ui.colored_label(theme::OK, status);
+                    }
+                    Screen::Failed { message } => {
+                        ui.colored_label(theme::ERR, format!("✗ {message}"));
                     }
                 });
             });
@@ -517,18 +624,28 @@ impl eframe::App for ParqApp {
                 let Some(result) = self.result.as_ref() else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(40.0);
-                        ui.label(
-                            egui::RichText::new("No results yet")
-                                .size(16.0)
+                        if let Screen::Loading { label } = &self.screen {
+                            ui.add(egui::Spinner::new().size(28.0).color(theme::ACCENT));
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .size(16.0)
+                                    .color(theme::ACCENT),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("No results yet")
+                                    .size(16.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Pick a data file, or write SQL and Run · Describe table for profiles",
+                                )
+                                .small()
                                 .color(theme::TEXT_MUTED),
-                        );
-                        ui.label(
-                            egui::RichText::new(
-                                "Pick a data file, or write SQL and Run · Describe table for profiles",
-                            )
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                        );
+                            );
+                        }
                     });
                     return;
                 };
@@ -665,10 +782,54 @@ mod tests {
                 continue;
             }
             app.open_data_file(p.clone());
-            assert!(app.error.is_none(), "error opening {f}: {:?}", app.error);
+            app.wait_until_settled();
+            assert!(app.inflight.is_none(), "timed out opening {f}");
+            if let Screen::Failed { message } = &app.screen {
+                panic!("error opening {f}: {message}");
+            }
             assert!(app.result.is_some(), "no result for {f}");
             let r = app.result.as_ref().unwrap();
             assert!(!r.columns.is_empty(), "empty columns for {f}");
         }
+    }
+
+    #[test]
+    fn missing_file_fails_on_the_ui_thread() {
+        let mut app = ParqApp::default();
+        app.open_data_file(PathBuf::from("this-file-does-not-exist.parquet"));
+        assert!(app.inflight.is_none());
+        match &app.screen {
+            Screen::Failed { message } => assert!(message.contains("not found"), "{message}"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn query_runs_without_blocking_the_caller() {
+        let probe = std::process::Command::new("duckdb")
+            .arg("--version")
+            .output();
+        if probe.is_err() {
+            return;
+        }
+        let mut app = ParqApp::default();
+        app.sql = "SELECT 7 AS n".into();
+        app.run_sql();
+        assert!(
+            matches!(app.screen, Screen::Loading { .. }),
+            "Run should return before DuckDB finishes"
+        );
+        app.wait_until_settled();
+        match &app.screen {
+            Screen::Ready { status } => assert!(status.contains("query"), "{status}"),
+            other => panic!("expected a finished query, got {other:?}"),
+        }
+        let cell = app
+            .result
+            .as_ref()
+            .and_then(|r| r.rows.first())
+            .and_then(|row| row.first())
+            .map(String::as_str);
+        assert_eq!(cell, Some("7"));
     }
 }

@@ -1,29 +1,180 @@
-//! Synchronous open / query / describe work.
+//! Open / query / describe work, and the thread that runs it.
 //!
-//! The UI thread calls these today. The background worker calls the same
-//! functions so a frame never waits on DuckDB.
+//! The UI submits a job and keeps painting. The worker thread calls the
+//! same functions the UI used to call inline, and a newer job cancels the
+//! DuckDB process that is already running.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
 
 use crate::derive::{self, DerivedCol};
 use crate::describe;
-use crate::duck::{self, QueryResult};
+use crate::duck::{self, JobControl, QueryResult};
 use crate::tree::FolderTree;
 
+#[derive(Debug)]
+pub enum JobKind {
+    Open { path: PathBuf, preview_limit: u64 },
+    Sql { sql: String },
+    Describe { path: PathBuf },
+}
+
+struct Job {
+    id: u64,
+    kind: JobKind,
+}
+
+#[derive(Debug)]
+pub enum JobOutput {
+    Open(OpenOutcome),
+    Sql(Result<QueryResult, String>),
+    Describe(Result<(QueryResult, String), String>),
+}
+
+pub enum JobEvent {
+    Version(Result<String, String>),
+    Done { id: u64, output: JobOutput },
+}
+
+/// Owns the DuckDB worker. Drop cancels the process it is running.
+pub struct Runtime {
+    tx: Sender<Job>,
+    rx: Receiver<JobEvent>,
+    control: JobControl,
+    next_id: u64,
+}
+
+impl Runtime {
+    pub fn spawn() -> Self {
+        let (job_tx, job_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let control = JobControl::new();
+        let worker_control = control.clone();
+        thread::Builder::new()
+            .name("parqview-duck".into())
+            .spawn(move || worker_loop(job_rx, event_tx, worker_control))
+            .expect("spawn duckdb worker");
+        Self {
+            tx: job_tx,
+            rx: event_rx,
+            control,
+            next_id: 1,
+        }
+    }
+
+    /// Cancel the running job and discard its result. No replacement is queued.
+    pub fn cancel(&mut self) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.control.set_latest(id);
+        self.control.cancel_running();
+    }
+
+    /// Queue `kind`, cancelling whatever is running. Returns `(job id, status label)`.
+    pub fn submit(&mut self, kind: JobKind) -> (u64, String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let label = job_label(&kind);
+        self.control.set_latest(id);
+        self.control.cancel_running();
+        let _ = self.tx.send(Job { id, kind });
+        (id, label)
+    }
+
+    pub fn try_recv(&self) -> Result<JobEvent, TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.control.set_latest(u64::MAX);
+        self.control.cancel_running();
+    }
+}
+
+fn job_label(kind: &JobKind) -> String {
+    match kind {
+        JobKind::Open { path, .. } => format!(
+            "Opening {}",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+        ),
+        JobKind::Sql { .. } => "Running query…".into(),
+        JobKind::Describe { .. } => "Running describe…".into(),
+    }
+}
+
+fn worker_loop(rx: Receiver<Job>, tx: Sender<JobEvent>, ctl: JobControl) {
+    let version = duck::check_duckdb_version().map_err(|e| format!("{e:#}"));
+    if tx.send(JobEvent::Version(version)).is_err() {
+        return;
+    }
+
+    while let Ok(first) = rx.recv() {
+        let job = coalesce(first, &rx);
+        if job.id != ctl.latest() {
+            continue;
+        }
+        let id = job.id;
+        duck::set_active_job(Some((ctl.clone(), id)));
+        let output = execute(job.kind);
+        duck::set_active_job(None);
+        if id != ctl.latest() || output_is_superseded(&output) {
+            continue;
+        }
+        if tx.send(JobEvent::Done { id, output }).is_err() {
+            break;
+        }
+    }
+}
+
+fn coalesce(mut job: Job, rx: &Receiver<Job>) -> Job {
+    loop {
+        match rx.try_recv() {
+            Ok(newer) => job = newer,
+            Err(_) => return job,
+        }
+    }
+}
+
+fn execute(kind: JobKind) -> JobOutput {
+    match kind {
+        JobKind::Open {
+            path,
+            preview_limit,
+        } => JobOutput::Open(open_file(path, preview_limit)),
+        JobKind::Sql { sql } => JobOutput::Sql(run_sql(&sql)),
+        JobKind::Describe { path } => JobOutput::Describe(run_describe(&path)),
+    }
+}
+
+fn output_is_superseded(output: &JobOutput) -> bool {
+    let text = match output {
+        JobOutput::Open(OpenOutcome::Rejected { message }) => message.as_str(),
+        JobOutput::Open(OpenOutcome::Loaded(loaded)) => loaded.error.as_deref().unwrap_or(""),
+        JobOutput::Sql(Err(message)) | JobOutput::Describe(Err(message)) => message.as_str(),
+        JobOutput::Sql(Ok(_)) | JobOutput::Describe(Ok(_)) => return false,
+    };
+    text.contains("superseded")
+}
+
+#[derive(Debug)]
+pub struct LoadedFile {
+    pub path: PathBuf,
+    pub total_rows: Option<u64>,
+    pub schema: Option<QueryResult>,
+    pub derived: Vec<DerivedCol>,
+    pub sql: String,
+    pub result: Option<QueryResult>,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
 pub enum OpenOutcome {
-    Rejected {
-        message: String,
-    },
-    Loaded {
-        path: PathBuf,
-        total_rows: Option<u64>,
-        schema: Option<QueryResult>,
-        derived: Vec<DerivedCol>,
-        sql: String,
-        result: Option<QueryResult>,
-        status: String,
-        error: Option<String>,
-    },
+    Rejected { message: String },
+    Loaded(Box<LoadedFile>),
 }
 
 pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
@@ -103,7 +254,7 @@ pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
         }
     };
 
-    OpenOutcome::Loaded {
+    OpenOutcome::Loaded(Box::new(LoadedFile {
         path,
         total_rows,
         schema,
@@ -112,7 +263,7 @@ pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
         result,
         status,
         error,
-    }
+    }))
 }
 
 pub fn run_sql(sql: &str) -> Result<QueryResult, String> {
@@ -121,4 +272,77 @@ pub fn run_sql(sql: &str) -> Result<QueryResult, String> {
 
 pub fn run_describe(path: &Path) -> Result<(QueryResult, String), String> {
     describe::describe_table(path).map_err(|e| format!("describe: {e:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_keeps_the_latest_queued_job() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(sample_job(2)).unwrap();
+        tx.send(sample_job(3)).unwrap();
+        drop(tx);
+        let got = coalesce(sample_job(1), &rx);
+        assert_eq!(got.id, 3);
+    }
+
+    #[test]
+    fn worker_runs_sql_and_keeps_the_later_submit() {
+        let probe = std::process::Command::new(duck::duckdb_bin())
+            .arg("--version")
+            .output();
+        if probe.is_err() {
+            return;
+        }
+        let mut rt = Runtime::spawn();
+        let (first, _) = rt.submit(JobKind::Sql {
+            sql: "SELECT 1 AS n".into(),
+        });
+        let (second, label) = rt.submit(JobKind::Sql {
+            sql: "SELECT 2 AS n".into(),
+        });
+        assert_eq!(label, "Running query…");
+        assert_ne!(first, second);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut saw_second = false;
+        while std::time::Instant::now() < deadline {
+            match rt.try_recv() {
+                Ok(JobEvent::Version(_)) => {}
+                Ok(JobEvent::Done { id, output }) => {
+                    assert_ne!(id, first, "superseded job must not be applied");
+                    assert_eq!(id, second);
+                    match output {
+                        JobOutput::Sql(Ok(result)) => {
+                            assert_eq!(
+                                result
+                                    .rows
+                                    .first()
+                                    .and_then(|r| r.first())
+                                    .map(String::as_str),
+                                Some("2")
+                            );
+                        }
+                        other => panic!("unexpected output: {other:?}"),
+                    }
+                    saw_second = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => thread::sleep(std::time::Duration::from_millis(10)),
+                Err(TryRecvError::Disconnected) => panic!("worker disconnected"),
+            }
+        }
+        assert!(saw_second, "timed out waiting for job {second}");
+    }
+
+    fn sample_job(id: u64) -> Job {
+        Job {
+            id,
+            kind: JobKind::Sql {
+                sql: format!("SELECT {id}"),
+            },
+        }
+    }
 }
