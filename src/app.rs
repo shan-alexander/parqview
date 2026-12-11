@@ -596,6 +596,7 @@ impl eframe::App for ParqApp {
 
         // ── Center: results (horizontal + vertical scroll) ───────────────
         let mut sort_col = None;
+        let mut copied = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -773,7 +774,8 @@ impl eframe::App for ParqApp {
                                                     .color(color)
                                                     .monospace(),
                                             )
-                                            .truncate();
+                                            .truncate()
+                                            .sense(egui::Sense::click());
                                             let response = if numeric[col_i] {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
@@ -785,10 +787,18 @@ impl eframe::App for ParqApp {
                                             } else {
                                                 ui.add(label)
                                             };
+                                            if response.clicked() {
+                                                copied = Some(cell_copy_text(cell));
+                                            }
                                             response.on_hover_ui(|ui| {
                                                 ui.label(
                                                     egui::RichText::new(cell_hover(cell))
                                                         .monospace(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new("Click to copy")
+                                                        .small()
+                                                        .color(theme::TEXT_MUTED),
                                                 );
                                             });
                                         });
@@ -797,6 +807,11 @@ impl eframe::App for ParqApp {
                             });
                     });
             });
+        if let Some(text) = copied {
+            let note = format!("copied {}", preview_line(&text));
+            ctx.copy_text(text);
+            self.note_ready(note);
+        }
         if let Some(column) = sort_col {
             self.sort_by_header(column);
         }
@@ -981,6 +996,15 @@ fn cell_face(cell: &Cell) -> (String, egui::Color32) {
         }
         Cell::Text(s) if s.is_empty() => ("∅".to_string(), theme::TEXT_MUTED),
         Cell::Text(s) | Cell::Number(s) => (preview_line(s), theme::TEXT),
+    }
+}
+
+fn cell_copy_text(cell: &Cell) -> String {
+    match cell {
+        Cell::Null => "null".to_string(),
+        Cell::Bool(true) => "true".to_string(),
+        Cell::Bool(false) => "false".to_string(),
+        Cell::Text(s) | Cell::Number(s) => s.clone(),
     }
 }
 
@@ -1175,6 +1199,15 @@ mod tests {
         let sql = sql.canonicalize().unwrap_or(sql);
         assert!(loaded.open_data.is_none());
         assert_eq!(loaded.load_sql.as_deref(), Some(sql.as_path()));
+    }
+
+    #[test]
+    fn cell_copy_keeps_null_distinct_from_empty_text() {
+        assert_eq!(cell_copy_text(&Cell::Null), "null");
+        assert_eq!(cell_copy_text(&Cell::Text(String::new())), "");
+        assert_eq!(cell_copy_text(&Cell::Number("1.5".into())), "1.5");
+        assert_eq!(cell_copy_text(&Cell::Bool(false)), "false");
+        assert_eq!(cell_copy_text(&Cell::Text("{\"a\":1}".into())), "{\"a\":1}");
     }
 
     #[test]
