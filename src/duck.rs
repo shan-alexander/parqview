@@ -1,7 +1,13 @@
 //! Thin DuckDB CLI backend — uses system `duckdb` (no native lib link / no SSL UI).
 
+use std::cell::RefCell;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -17,6 +23,74 @@ pub struct QueryResult {
     pub sql: String,
 }
 
+/// Marker error: this DuckDB call lost the race to a newer job.
+#[derive(Debug)]
+struct Superseded;
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("superseded")
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+pub fn is_superseded(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<Superseded>().is_some())
+}
+
+/// Shared between the UI thread and the DuckDB worker.
+///
+/// The worker installs `(control, job_id)` on its thread. The UI stores a new
+/// id and kills the running child; in-flight reads then return [`Superseded`].
+#[derive(Clone)]
+pub struct JobControl {
+    latest: Arc<AtomicU64>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+}
+
+impl JobControl {
+    pub fn new() -> Self {
+        Self {
+            latest: Arc::new(AtomicU64::new(0)),
+            child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_latest(&self, id: u64) {
+        self.latest.store(id, Ordering::SeqCst);
+    }
+
+    pub fn latest(&self) -> u64 {
+        self.latest.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel_running(&self) {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_JOB: RefCell<Option<(JobControl, u64)>> = const { RefCell::new(None) };
+}
+
+/// Install cancel control for DuckDB calls on this thread. `None` clears it.
+pub fn set_active_job(job: Option<(JobControl, u64)>) {
+    ACTIVE_JOB.with(|slot| *slot.borrow_mut() = job);
+}
+
+fn superseded() -> anyhow::Error {
+    anyhow::Error::new(Superseded)
+}
+
+fn lock_child(ctl: &JobControl) -> std::sync::MutexGuard<'_, Option<std::process::Child>> {
+    ctl.child.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn duckdb_bin() -> PathBuf {
     std::env::var_os("DUCKDB_BIN")
         .map(PathBuf::from)
@@ -24,15 +98,12 @@ pub fn duckdb_bin() -> PathBuf {
 }
 
 pub fn check_duckdb_version() -> Result<String> {
-    let out = Command::new(duckdb_bin())
-        .arg("--version")
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to spawn duckdb ({})",
-                duckdb_bin().display()
-            )
-        })?;
+    let mut cmd = Command::new(duckdb_bin());
+    cmd.arg("--version");
+    let out = run_duckdb(
+        cmd,
+        format!("failed to spawn duckdb ({})", duckdb_bin().display()),
+    )?;
     if !out.status.success() {
         bail!("duckdb --version failed with status {}", out.status);
     }
@@ -43,15 +114,15 @@ pub fn check_duckdb_version() -> Result<String> {
 /// Run SQL; expect JSON array of objects (duckdb -json).
 pub fn query_json(sql: &str) -> Result<QueryResult> {
     let start = std::time::Instant::now();
-    let out = Command::new(duckdb_bin())
-        .args(["-json", "-c", sql])
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to spawn duckdb ({}). Is duckdb on PATH?",
-                duckdb_bin().display()
-            )
-        })?;
+    let mut cmd = Command::new(duckdb_bin());
+    cmd.args(["-json", "-c", sql]);
+    let out = run_duckdb(
+        cmd,
+        format!(
+            "failed to spawn duckdb ({}). Is duckdb on PATH?",
+            duckdb_bin().display()
+        ),
+    )?;
 
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -213,10 +284,11 @@ impl QueryResult {
 
 fn describe_sql_columns(sql: &str) -> Vec<String> {
     let desc_sql = format!("SELECT column_name FROM (DESCRIBE ({sql}))");
-    let out = Command::new(duckdb_bin())
-        .args(["-json", "-c", &desc_sql])
-        .output();
-    let Ok(out) = out else { return vec![] };
+    let mut cmd = Command::new(duckdb_bin());
+    cmd.args(["-json", "-c", &desc_sql]);
+    let Ok(out) = run_duckdb(cmd, "describe columns".into()) else {
+        return vec![];
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if stdout.is_empty() {
         return vec![];
@@ -233,4 +305,181 @@ fn describe_sql_columns(sql: &str) -> Vec<String> {
         }
     }
     cols
+}
+
+fn run_duckdb(mut cmd: Command, context: String) -> Result<Output> {
+    match spawn_output(&mut cmd) {
+        Err(e) if is_superseded(&e) => Err(e),
+        other => other.with_context(|| context),
+    }
+}
+
+/// Run `cmd` to completion.
+///
+/// With no active job this is `Command::output`. With an active job, stdout and
+/// stderr are drained on side threads (so a large result cannot fill the pipe
+/// and stall) and the child is killed once [`JobControl::latest`] moves on.
+fn spawn_output(cmd: &mut Command) -> Result<Output> {
+    let active = ACTIVE_JOB.with(|slot| slot.borrow().clone());
+    let Some((ctl, job_id)) = active else {
+        return Ok(cmd.output()?);
+    };
+    if ctl.latest() != job_id {
+        return Err(superseded());
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_thread = thread::spawn(move || read_pipe(stdout));
+    let stderr_thread = thread::spawn(move || read_pipe(stderr));
+
+    {
+        let mut guard = lock_child(&ctl);
+        if ctl.latest() != job_id {
+            drop(guard);
+            reap_cancelled(Some(child), stdout_thread, stderr_thread);
+            return Err(superseded());
+        }
+        *guard = Some(child);
+    }
+
+    let status = loop {
+        if ctl.latest() != job_id {
+            let child = lock_child(&ctl).take();
+            reap_cancelled(child, stdout_thread, stderr_thread);
+            return Err(superseded());
+        }
+        let mut guard = lock_child(&ctl);
+        let Some(child) = guard.as_mut() else {
+            drop(guard);
+            reap_cancelled(None, stdout_thread, stderr_thread);
+            return Err(superseded());
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut child = guard.take().unwrap();
+                drop(guard);
+                break child.wait()?;
+            }
+            Ok(None) => {
+                drop(guard);
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                drop(guard);
+                let child = lock_child(&ctl).take();
+                reap_cancelled(child, stdout_thread, stderr_thread);
+                return Err(e.into());
+            }
+        }
+    };
+
+    let stdout = join_pipe(stdout_thread);
+    let stderr = join_pipe(stderr_thread);
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_pipe(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut buf);
+    }
+    buf
+}
+
+fn join_pipe(handle: thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    handle.join().unwrap_or_default()
+}
+
+fn reap_cancelled(
+    child: Option<std::process::Child>,
+    stdout_thread: thread::JoinHandle<Vec<u8>>,
+    stderr_thread: thread::JoinHandle<Vec<u8>>,
+) {
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superseded_error_is_recognized_through_context() {
+        let err = anyhow::Error::new(Superseded).context("while querying");
+        assert!(is_superseded(&err));
+        let other = anyhow::Error::msg("parse duckdb JSON");
+        assert!(!is_superseded(&other));
+    }
+
+    #[test]
+    fn newer_job_cancels_running_process() {
+        let ctl = JobControl::new();
+        ctl.set_latest(1);
+        set_active_job(Some((ctl.clone(), 1)));
+
+        let ctl2 = ctl.clone();
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            ctl2.set_latest(2);
+            ctl2.cancel_running();
+        });
+
+        let start = std::time::Instant::now();
+        let mut cmd = slow_command();
+        let err = spawn_output(&mut cmd).expect_err("slow command should be cancelled");
+        assert!(is_superseded(&err), "{err:#}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "cancel took {:?}",
+            start.elapsed()
+        );
+        killer.join().unwrap();
+        set_active_job(None);
+    }
+
+    #[test]
+    fn interruptible_path_reads_large_stdout() {
+        let probe = Command::new(duckdb_bin()).arg("--version").output();
+        if probe.is_err() {
+            return;
+        }
+        let ctl = JobControl::new();
+        ctl.set_latest(7);
+        set_active_job(Some((ctl, 7)));
+        let mut cmd = Command::new(duckdb_bin());
+        cmd.args(["-c", "SELECT repeat('x', 200000) AS s"]);
+        let out = spawn_output(&mut cmd).expect("duckdb large read");
+        set_active_job(None);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.len() > 100_000, "len {}", out.stdout.len());
+    }
+
+    fn slow_command() -> Command {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "6", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        cmd
+    }
 }
