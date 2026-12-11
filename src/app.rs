@@ -38,6 +38,8 @@ pub struct ParqApp {
     inflight: Option<u64>,
     runtime: Runtime,
     preview_limit: u64,
+    /// `total_rows` counts the open file. Show it beside the grid only for that preview.
+    show_file_total: bool,
     show_schema: bool,
     theme_applied: bool,
     /// `None` until the worker reports. Avoids a false "missing" flash at startup.
@@ -59,6 +61,7 @@ impl Default for ParqApp {
             inflight: None,
             runtime: Runtime::spawn(),
             preview_limit: 100,
+            show_file_total: false,
             show_schema: true,
             theme_applied: false,
             duckdb_version: None,
@@ -145,6 +148,7 @@ impl ParqApp {
                 self.derived = derived;
                 self.sql = sql;
                 self.result = result;
+                self.show_file_total = true;
                 if let Some(message) = error {
                     self.screen = Screen::Failed { message };
                 } else {
@@ -171,6 +175,7 @@ impl ParqApp {
             r.elapsed_ms
         );
         self.result = Some(r);
+        self.show_file_total = false;
         self.screen = Screen::Ready { status };
     }
 
@@ -189,6 +194,7 @@ impl ParqApp {
     fn apply_describe(&mut self, r: QueryResult, summary: String) {
         let status = format!("✓ {summary}  ·  {} ms", r.elapsed_ms);
         self.result = Some(r);
+        self.show_file_total = false;
         self.screen = Screen::Ready { status };
     }
 
@@ -449,7 +455,7 @@ impl eframe::App for ParqApp {
                         .color(theme::TEXT_MUTED),
                 );
                 ui.label(
-                    egui::RichText::new("Σ .sql → right-click → Load SQL")
+                    egui::RichText::new("Σ .sql → click to load")
                         .small()
                         .color(theme::TEXT_MUTED),
                 );
@@ -571,11 +577,11 @@ impl eframe::App for ParqApp {
                 ui.horizontal(|ui| {
                     theme::section_label(ui, "Results");
                     if let Some(r) = &self.result {
-                        let hint_str = if let Some(hint) = r.row_count_hint {
-                            format!("{} × {} (of ~{})", r.columns.len(), r.rows.len(), hint)
-                        } else {
-                            format!("{} × {}", r.columns.len(), r.rows.len())
-                        };
+                        let hint_str = results_summary(
+                            r.columns.len(),
+                            r.rows.len(),
+                            self.show_file_total.then_some(self.total_rows).flatten(),
+                        );
                         ui.label(
                             egui::RichText::new(hint_str)
                                 .small()
@@ -715,6 +721,14 @@ impl eframe::App for ParqApp {
                             });
                     });
             });
+    }
+}
+
+/// Rows returned, plus the open file's row count when this grid is that file's preview.
+fn results_summary(columns: usize, shown: usize, file_rows: Option<u64>) -> String {
+    match file_rows {
+        Some(total) => format!("{columns} × {shown} shown / {total} in file"),
+        None => format!("{columns} × {shown}"),
     }
 }
 
@@ -922,6 +936,16 @@ mod tests {
         let sql = sql.canonicalize().unwrap_or(sql);
         assert!(loaded.open_data.is_none());
         assert_eq!(loaded.load_sql.as_deref(), Some(sql.as_path()));
+    }
+
+    #[test]
+    fn results_summary_uses_the_file_count_only_for_a_preview() {
+        assert_eq!(results_summary(4, 100, None), "4 × 100");
+        assert_eq!(
+            results_summary(4, 100, Some(50_000)),
+            "4 × 100 shown / 50000 in file"
+        );
+        assert_eq!(results_summary(8, 12, None), "8 × 12");
     }
 
     #[test]
