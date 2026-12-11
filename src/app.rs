@@ -661,8 +661,8 @@ impl eframe::App for ParqApp {
                 let numeric: Vec<bool> = (0..result.columns.len())
                     .map(|i| result.column_is_numeric(i))
                     .collect();
-                let cols = result.columns.clone();
-                let rows = result.rows.clone();
+                let cols = &result.columns;
+                let rows = &result.rows;
                 let avail_h = ui.available_height().max(120.0);
                 let col_w = 140.0_f32;
                 let table_w = (cols.len() as f32) * col_w;
@@ -688,7 +688,7 @@ impl eframe::App for ParqApp {
                             .min_scrolled_height(avail_h - 8.0)
                             .max_scroll_height(avail_h - 8.0)
                             .header(22.0, |mut header| {
-                                for c in &cols {
+                                for c in cols {
                                     header.col(|ui| {
                                         ui.label(
                                             egui::RichText::new(c)
