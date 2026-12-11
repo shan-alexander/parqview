@@ -58,6 +58,10 @@ pub struct ParqApp {
     sort: Vec<SortKey>,
     /// Long or JSON cell opened from the grid.
     inspector: Option<Inspector>,
+    /// Full failure text. The status bar stays one short line.
+    error_banner: Option<String>,
+    /// Last successful status line, restored when the banner is dismissed.
+    last_ok: String,
     show_schema: bool,
     theme_applied: bool,
     /// `None` until the worker reports. Avoids a false "missing" flash at startup.
@@ -86,6 +90,8 @@ impl Default for ParqApp {
             keep_file_total: false,
             sort: Vec::new(),
             inspector: None,
+            error_banner: None,
+            last_ok: String::new(),
             show_schema: true,
             theme_applied: false,
             duckdb_version: None,
@@ -152,7 +158,7 @@ impl ParqApp {
     fn apply_open(&mut self, outcome: OpenOutcome) {
         match outcome {
             OpenOutcome::Rejected { message } => {
-                self.screen = Screen::Failed { message };
+                self.raise_error(message);
             }
             OpenOutcome::Loaded(loaded) => {
                 let LoadedFile {
@@ -180,9 +186,9 @@ impl ParqApp {
                 self.sort.clear();
                 self.inspector = None;
                 if let Some(message) = error {
-                    self.screen = Screen::Failed { message };
+                    self.raise_error(message);
                 } else {
-                    self.screen = Screen::Ready { status };
+                    self.mark_ready(status);
                 }
             }
         }
@@ -222,7 +228,7 @@ impl ParqApp {
             self.show_file_total = false;
         }
         self.inspector = None;
-        self.screen = Screen::Ready { status };
+        self.mark_ready(status);
     }
 
     fn run_describe(&mut self) {
@@ -245,7 +251,7 @@ impl ParqApp {
         self.profile_summary = summary;
         self.grid_tab = GridTab::Profile;
         self.inspector = None;
-        self.screen = Screen::Ready { status };
+        self.mark_ready(status);
     }
 
     fn shown_result(&self) -> Option<&QueryResult> {
@@ -272,6 +278,7 @@ impl ParqApp {
     fn start_job(&mut self, kind: JobKind) {
         let (id, label) = self.runtime.submit(kind);
         self.inflight = Some(id);
+        self.error_banner = None;
         self.screen = Screen::Loading { label };
     }
 
@@ -279,18 +286,44 @@ impl ParqApp {
     fn fail_now(&mut self, message: String) {
         self.runtime.cancel();
         self.inflight = None;
+        self.raise_error(message);
+    }
+
+    fn mark_ready(&mut self, status: String) {
+        self.last_ok = status.clone();
+        self.error_banner = None;
+        self.screen = Screen::Ready { status };
+    }
+
+    fn raise_error(&mut self, message: String) {
+        self.error_banner = Some(message.clone());
         self.screen = Screen::Failed { message };
+    }
+
+    fn dismiss_error(&mut self) {
+        self.error_banner = None;
+        if !matches!(self.screen, Screen::Failed { .. }) {
+            return;
+        }
+        if self.last_ok.is_empty() {
+            self.screen = Screen::Idle;
+        } else {
+            self.screen = Screen::Ready {
+                status: self.last_ok.clone(),
+            };
+        }
     }
 
     fn note_ready(&mut self, status: String) {
         if self.inflight.is_none() {
+            self.last_ok = status.clone();
             self.screen = Screen::Ready { status };
         }
     }
 
     fn note_failed(&mut self, message: String) {
         if self.inflight.is_none() {
-            self.screen = Screen::Failed { message };
+            self.raise_error(message);
         }
     }
 
@@ -317,9 +350,9 @@ impl ParqApp {
         match output {
             JobOutput::Open(outcome) => self.apply_open(outcome),
             JobOutput::Sql(Ok(result)) => self.apply_query(result),
-            JobOutput::Sql(Err(message)) => self.screen = Screen::Failed { message },
+            JobOutput::Sql(Err(message)) => self.raise_error(message),
             JobOutput::Describe(Ok((result, summary))) => self.apply_describe(result, summary),
-            JobOutput::Describe(Err(message)) => self.screen = Screen::Failed { message },
+            JobOutput::Describe(Err(message)) => self.raise_error(message),
         }
     }
 
@@ -418,8 +451,8 @@ impl eframe::App for ParqApp {
                     Screen::Ready { status } => {
                         ui.colored_label(theme::OK, status);
                     }
-                    Screen::Failed { message } => {
-                        ui.colored_label(theme::ERR, format!("✗ {message}"));
+                    Screen::Failed { .. } => {
+                        ui.colored_label(theme::ERR, "failed");
                     }
                 });
             });
@@ -628,6 +661,7 @@ impl eframe::App for ParqApp {
         let mut copied = None;
         let mut inspect = None;
         let mut close_inspector = false;
+        let mut dismiss_banner = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -700,6 +734,12 @@ impl eframe::App for ParqApp {
                     }
                 });
                 ui.add_space(6.0);
+
+                if let Some(message) = &self.error_banner {
+                    if error_banner_ui(ui, message) {
+                        dismiss_banner = true;
+                    }
+                }
 
                 let tab = self.grid_tab;
                 let shown = if tab == GridTab::Data {
@@ -953,7 +993,38 @@ impl eframe::App for ParqApp {
         if let Some((column, shift)) = sort_col {
             self.sort_by_header(column, shift);
         }
+        if dismiss_banner {
+            self.dismiss_error();
+        }
     }
+}
+
+/// Full error above the grid. Returns true when the user dismisses it.
+fn error_banner_ui(ui: &mut egui::Ui, message: &str) -> bool {
+    let mut dismiss = false;
+    egui::Frame::new()
+        .fill(theme::BG_RAISED)
+        .stroke(egui::Stroke::new(1.0_f32, theme::ERR))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Error").strong().color(theme::ERR));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("error_banner")
+                .max_height(96.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(message).monospace().color(theme::TEXT));
+                });
+        });
+    ui.add_space(6.0);
+    dismiss
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1592,6 +1663,36 @@ mod tests {
             elapsed_ms: 1,
             sql: format!("SELECT {column}"),
         }
+    }
+
+    #[test]
+    fn dismiss_restores_the_short_status_and_keeps_the_grid() {
+        let mut app = ParqApp::default();
+        app.result = Some(tiny_result("n", "1"));
+        app.note_ready("✓ query  ·  1 cols".into());
+        let message = "Parser Error: syntax error at or near \"FORM\"".to_string();
+        app.apply_output(JobOutput::Sql(Err(message.clone())));
+        assert_eq!(app.error_banner.as_deref(), Some(message.as_str()));
+        assert!(app.result.is_some(), "a failed query leaves the grid up");
+        match &app.screen {
+            Screen::Failed { message } => assert!(message.contains("FORM"), "{message}"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+
+        app.dismiss_error();
+        assert!(app.error_banner.is_none());
+        match &app.screen {
+            Screen::Ready { status } => assert_eq!(status, "✓ query  ·  1 cols"),
+            other => panic!("expected the previous status, got {other:?}"),
+        }
+
+        app.fail_now("SQL is empty".into());
+        app.apply_query(tiny_result("n", "7"));
+        assert!(
+            app.error_banner.is_none(),
+            "a finished query clears the banner"
+        );
+        assert!(matches!(app.screen, Screen::Ready { .. }));
     }
 
     #[test]
