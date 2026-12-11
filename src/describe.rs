@@ -620,7 +620,7 @@ fn delimited_glob(dir: &Path, ext: &str, recursive: bool) -> String {
 }
 
 fn sql_glob(dir: &Path, pattern: &str) -> String {
-    let mut text = dir.to_string_lossy().replace('\\', "/");
+    let mut text = duck::duckdb_path(dir);
     if !text.ends_with('/') {
         text.push('/');
     }

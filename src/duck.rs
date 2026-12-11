@@ -336,9 +336,21 @@ pub fn count_relation(relation: &str) -> Result<u64> {
     Ok(n)
 }
 
-/// Quote a filesystem path for DuckDB string literal.
+/// Filesystem path in the form DuckDB accepts: forward slashes, no `\\?\` prefix.
+pub fn duckdb_path(path: &Path) -> String {
+    let mut text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        text = rest.to_string();
+        if let Some(unc) = text.strip_prefix(r"UNC\") {
+            text = format!("//{unc}");
+        }
+    }
+    text.replace('\\', "/")
+}
+
+/// Quote a filesystem path for a DuckDB string literal.
 pub fn path_sql(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\'', "''");
+    let s = duckdb_path(path).replace('\'', "''");
     format!("'{s}'")
 }
 
@@ -978,6 +990,22 @@ fn reap_cancelled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_sql_uses_forward_slashes() {
+        assert_eq!(
+            path_sql(std::path::Path::new(r"C:\data\it's.parquet")),
+            "'C:/data/it''s.parquet'"
+        );
+        assert_eq!(
+            path_sql(std::path::Path::new(r"\\?\C:\data\file.parquet")),
+            "'C:/data/file.parquet'"
+        );
+        assert_eq!(
+            duckdb_path(std::path::Path::new(r"\\?\UNC\server\share\file.csv")),
+            "//server/share/file.csv"
+        );
+    }
 
     #[test]
     fn superseded_error_is_recognized_through_context() {
