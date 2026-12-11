@@ -15,9 +15,18 @@ use crate::tree::FolderTree;
 
 #[derive(Debug)]
 pub enum JobKind {
-    Open { path: PathBuf, preview_limit: u64 },
-    Sql { sql: String },
-    Describe { path: PathBuf },
+    Open {
+        path: PathBuf,
+        preview_limit: u64,
+        derive_columns: bool,
+    },
+    Sql {
+        sql: String,
+    },
+    Describe {
+        path: PathBuf,
+        derive_columns: bool,
+    },
 }
 
 struct Job {
@@ -143,9 +152,13 @@ fn execute(kind: JobKind) -> JobOutput {
         JobKind::Open {
             path,
             preview_limit,
-        } => JobOutput::Open(open_file(path, preview_limit)),
+            derive_columns,
+        } => JobOutput::Open(open_file(path, preview_limit, derive_columns)),
         JobKind::Sql { sql } => JobOutput::Sql(run_sql(&sql)),
-        JobKind::Describe { path } => JobOutput::Describe(run_describe(&path)),
+        JobKind::Describe {
+            path,
+            derive_columns,
+        } => JobOutput::Describe(run_describe(&path, derive_columns)),
     }
 }
 
@@ -177,7 +190,7 @@ pub enum OpenOutcome {
     Loaded(Box<LoadedFile>),
 }
 
-pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
+pub fn open_file(path: PathBuf, preview_limit: u64, derive_columns: bool) -> OpenOutcome {
     if !path.exists() {
         return OpenOutcome::Rejected {
             message: format!("not found: {}", path.display()),
@@ -204,8 +217,12 @@ pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
     if let Err(e) = duck::register_data(&relation) {
         error = Some(format!("open: {e:#}"));
     }
-    let columns = derive::list_columns("data").unwrap_or_default();
-    let derived = derive::detect_derived_from("data", &columns).unwrap_or_default();
+    let derived = if derive_columns {
+        let columns = derive::list_columns("data").unwrap_or_default();
+        derive::detect_derived_from("data", &columns).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let sql = derive::select_star_from("data", &derived, preview_limit);
 
     let total_rows = match duck::count_relation("data") {
@@ -274,8 +291,8 @@ pub fn run_sql(sql: &str) -> Result<QueryResult, String> {
     duck::query_json(sql).map_err(|e| format!("{e:#}"))
 }
 
-pub fn run_describe(path: &Path) -> Result<(QueryResult, String), String> {
-    describe::describe_table(path).map_err(|e| format!("describe: {e:#}"))
+pub fn run_describe(path: &Path, derive_columns: bool) -> Result<(QueryResult, String), String> {
+    describe::describe_table(path, derive_columns).map_err(|e| format!("describe: {e:#}"))
 }
 
 #[cfg(test)]
@@ -339,6 +356,55 @@ mod tests {
             }
         }
         assert!(saw_second, "timed out waiting for job {second}");
+    }
+
+    #[test]
+    fn opening_without_derive_skips_the_currency_scan() {
+        if std::process::Command::new(duck::duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "parqview-open-derive-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "id,revenue\n\
+             1,\"$10\"\n\
+             2,\"€20\"\n\
+             3,\"$30\"\n\
+             4,\"€40\"\n\
+             5,\"$50\"\n",
+        )
+        .unwrap();
+        let off = open_file(path.clone(), 10, false);
+        let on = open_file(path.clone(), 10, true);
+        let _ = std::fs::remove_file(&path);
+        match off {
+            OpenOutcome::Loaded(loaded) => {
+                assert!(loaded.derived.is_empty());
+                assert!(!loaded.sql.contains("pv_deriv"), "{}", loaded.sql);
+            }
+            OpenOutcome::Rejected { message } => panic!("{message}"),
+        }
+        match on {
+            OpenOutcome::Loaded(loaded) => {
+                assert!(
+                    loaded.sql.contains("pv_deriv"),
+                    "currency strings should be derived: {}",
+                    loaded.sql
+                );
+            }
+            OpenOutcome::Rejected { message } => panic!("{message}"),
+        }
     }
 
     fn sample_job(id: u64) -> Job {

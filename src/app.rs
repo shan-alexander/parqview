@@ -19,6 +19,7 @@ const PREF_LIMIT: &str = "parqview.preview_limit";
 const PREF_SCHEMA: &str = "parqview.show_schema";
 const PREF_HISTORY: &str = "parqview.sql_history";
 const PREF_EDITOR: &str = "parqview.editor_open";
+const PREF_DERIVE: &str = "parqview.derive_columns";
 const HISTORY_CAP: usize = 30;
 const HISTORY_MAX_CHARS: usize = 64 * 1024;
 
@@ -50,6 +51,10 @@ pub struct ParqApp {
     grid_tab: GridTab,
     /// Ethereal derived columns for the open data file.
     derived: Vec<DerivedCol>,
+    /// Currency and numeric-string detection. Off until the user asks.
+    derive_columns: bool,
+    /// After a derive toggle on the Profile tab, describe once the reopen finishes.
+    describe_after_open: bool,
     sql: String,
     /// Statements the user ran, oldest first.
     history: Vec<String>,
@@ -91,6 +96,8 @@ impl Default for ParqApp {
             profile_summary: String::new(),
             grid_tab: GridTab::Data,
             derived: Vec::new(),
+            derive_columns: false,
+            describe_after_open: false,
             sql: String::new(),
             history: Vec::new(),
             editor_open: true,
@@ -164,6 +171,9 @@ impl ParqApp {
         if let Some(raw) = storage.get_string(PREF_EDITOR) {
             self.editor_open = raw != "0";
         }
+        if let Some(raw) = storage.get_string(PREF_DERIVE) {
+            self.derive_columns = raw == "1";
+        }
         if let Some(raw) = storage.get_string(PREF_HISTORY) {
             self.history = history_from_storage(&raw);
         }
@@ -185,6 +195,10 @@ impl ParqApp {
         if let Ok(raw) = serde_json::to_string(&self.history) {
             storage.set_string(PREF_HISTORY, raw);
         }
+        storage.set_string(
+            PREF_DERIVE,
+            if self.derive_columns { "1" } else { "0" }.to_string(),
+        );
     }
 
     fn load_sql_file(&mut self, path: PathBuf) {
@@ -217,12 +231,33 @@ impl ParqApp {
         self.start_job(JobKind::Open {
             path,
             preview_limit: self.preview_limit,
+            derive_columns: self.derive_columns,
         });
+    }
+
+    /// Turn derivation on or off and refresh the open file so the grid matches.
+    fn set_derive_columns(&mut self, on: bool) {
+        if self.derive_columns == on {
+            return;
+        }
+        self.derive_columns = on;
+        self.derived.clear();
+        self.profile = None;
+        self.profile_summary.clear();
+        let Some(path) = self.open_path.clone() else {
+            return;
+        };
+        if !FolderTree::is_tabular(&path) {
+            return;
+        }
+        self.describe_after_open = self.grid_tab == GridTab::Profile;
+        self.open_data_file(path);
     }
 
     fn apply_open(&mut self, outcome: OpenOutcome) {
         match outcome {
             OpenOutcome::Rejected { message } => {
+                self.describe_after_open = false;
                 self.raise_error(message);
             }
             OpenOutcome::Loaded(loaded) => {
@@ -251,9 +286,14 @@ impl ParqApp {
                 self.sort.clear();
                 self.inspector = None;
                 if let Some(message) = error {
+                    self.describe_after_open = false;
                     self.raise_error(message);
                 } else {
                     self.mark_ready(status);
+                    if self.describe_after_open {
+                        self.describe_after_open = false;
+                        self.run_describe();
+                    }
                 }
             }
         }
@@ -326,7 +366,10 @@ impl ParqApp {
         }
         self.grid_tab = GridTab::Profile;
         self.inspector = None;
-        self.start_job(JobKind::Describe { path });
+        self.start_job(JobKind::Describe {
+            path,
+            derive_columns: self.derive_columns,
+        });
     }
 
     fn apply_describe(&mut self, r: QueryResult, summary: String) {
@@ -370,6 +413,7 @@ impl ParqApp {
     fn fail_now(&mut self, message: String) {
         self.runtime.cancel();
         self.inflight = None;
+        self.describe_after_open = false;
         self.raise_error(message);
     }
 
@@ -487,6 +531,16 @@ impl eframe::App for ParqApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.checkbox(&mut self.show_schema, "schema");
+                        let mut derive_on = self.derive_columns;
+                        if ui
+                            .checkbox(&mut derive_on, "derive")
+                            .on_hover_text(
+                                "Detect currency and numeric strings. Refreshes the open file.",
+                            )
+                            .changed()
+                        {
+                            self.set_derive_columns(derive_on);
+                        }
                         ui.add(
                             egui::DragValue::new(&mut self.preview_limit)
                                 .range(1..=50_000)
@@ -1619,6 +1673,29 @@ mod tests {
         }
 
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn derive_columns_stay_off_until_asked() {
+        let mut app = ParqApp::default();
+        assert!(!app.derive_columns);
+        app.set_derive_columns(true);
+        assert!(app.derive_columns);
+        assert!(app.inflight.is_none(), "nothing is open to refresh");
+
+        let mut store = MemStore(std::collections::HashMap::new());
+        app.save_prefs(&mut store);
+        let mut restored = ParqApp::default();
+        restored.load_prefs(&store);
+        assert!(restored.derive_columns);
+
+        let mut off = ParqApp::default();
+        off.derive_columns = true;
+        off.load_prefs(&MemStore(std::collections::HashMap::new()));
+        assert!(
+            off.derive_columns,
+            "a missing pref leaves the default alone"
+        );
     }
 
     #[test]

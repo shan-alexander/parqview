@@ -17,14 +17,19 @@ struct ColMeta {
 
 /// Run full intelligent describe for a tabular file path.
 ///
-/// One DESCRIBE, one derived-column sample, one aggregate over every column,
-/// and one grain check. The aggregate replaces a per-column `UNION ALL`.
-pub fn describe_table(path: &Path) -> Result<(QueryResult, String)> {
+/// One DESCRIBE, one aggregate over every column, and one grain check.
+/// `derive_columns` adds the currency and numeric-string sample. The aggregate
+/// replaces a per-column `UNION ALL`.
+pub fn describe_table(path: &Path, derive_columns: bool) -> Result<(QueryResult, String)> {
     let relation = relation_sql(path)?;
     duck::register_data(&relation)?;
     let base = "data";
     let described = derive::list_columns(base)?;
-    let derived = derive::detect_derived_from(base, &described).unwrap_or_default();
+    let derived = if derive_columns {
+        derive::detect_derived_from(base, &described).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let source = derive::enhanced_from(base, &derived);
     let cols = column_metas_from(&described, &derived);
     if cols.is_empty() {
@@ -675,7 +680,7 @@ mod tests {
         if !p.exists() {
             return;
         }
-        let (r, summary) = describe_table(&p).expect("describe");
+        let (r, summary) = describe_table(&p, true).expect("describe");
         assert!(!r.rows.is_empty(), "expected profile rows");
         assert!(summary.contains("grain"), "{summary}");
         let has_id = r
@@ -705,7 +710,7 @@ mod tests {
         if !p.exists() {
             return;
         }
-        let (r, summary) = describe_table(&p).expect("describe dir");
+        let (r, summary) = describe_table(&p, true).expect("describe dir");
         assert!(!r.rows.is_empty(), "expected profile rows");
         assert!(summary.contains("describe"), "{summary}");
     }
@@ -761,7 +766,18 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             return;
         }
-        let (profile, summary) = describe_table(&path).expect("describe");
+        let (plain, plain_summary) = describe_table(&path, false).expect("describe");
+        assert!(plain_summary.contains("(+0 derived)"), "{plain_summary}");
+        let plain_names: Vec<&str> = plain
+            .rows
+            .iter()
+            .filter_map(|row| plain.get(row, "column_name"))
+            .collect();
+        assert!(
+            plain_names.iter().all(|n| !n.contains("currency")),
+            "{plain_names:?}"
+        );
+        let (profile, summary) = describe_table(&path, true).expect("describe");
         let _ = std::fs::remove_file(&path);
         assert!(summary.contains("5 rows"), "{summary}");
         assert!(summary.contains("unique grain"), "{summary}");
