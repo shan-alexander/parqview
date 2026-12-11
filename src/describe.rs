@@ -20,7 +20,7 @@ struct ColMeta {
 /// One DESCRIBE, one derived-column sample, one aggregate over every column,
 /// and one grain check. The aggregate replaces a per-column `UNION ALL`.
 pub fn describe_table(path: &Path) -> Result<(QueryResult, String)> {
-    let relation = relation_sql(path);
+    let relation = relation_sql(path)?;
     duck::register_data(&relation)?;
     let base = "data";
     let described = derive::list_columns(base)?;
@@ -463,25 +463,18 @@ fn grain_note(grain: &[String], stats: Option<&GrainStats>, n: u64) -> String {
 }
 
 /// DuckDB relation expression for a path (handles jsonl, directories, and single files).
-pub fn relation_sql(path: &Path) -> String {
+///
+/// A directory is a parquet glob, a csv/tsv glob, or an error when those files
+/// are missing or mixed together.
+pub fn relation_sql(path: &Path) -> Result<String> {
     if path.is_dir() {
-        let p_str = path.to_string_lossy().replace('\'', "''");
-        let mut has_direct_parquet = false;
-        if let Ok(rd) = std::fs::read_dir(path) {
-            has_direct_parquet = rd.flatten().any(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("parquet"))
-                    .unwrap_or(false)
-            });
-        }
-        if has_direct_parquet {
-            return format!("read_parquet('{p_str}/*.parquet', union_by_name := true)");
-        }
-        return format!("read_parquet('{p_str}/**/*.parquet', union_by_name := true)");
+        folder_relation(path)
+    } else {
+        Ok(file_relation(path))
     }
+}
 
+fn file_relation(path: &Path) -> String {
     let p = path_sql(path);
     let ext = path
         .extension()
@@ -494,6 +487,140 @@ pub fn relation_sql(path: &Path) -> String {
         "csv" | "tsv" => format!("read_csv_auto({p}, header := true)"),
         _ => p,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderKind {
+    Parquet,
+    Csv,
+    Tsv,
+}
+
+fn folder_kind(path: &Path) -> Option<FolderKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "parquet" => Some(FolderKind::Parquet),
+        "csv" => Some(FolderKind::Csv),
+        "tsv" => Some(FolderKind::Tsv),
+        _ => None,
+    }
+}
+
+fn folder_relation(dir: &Path) -> Result<String> {
+    let mut parquet = false;
+    let mut csv = false;
+    let mut tsv = false;
+    let mut subdirs = false;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = ent.path();
+            if path.is_dir() {
+                subdirs = true;
+                continue;
+            }
+            match folder_kind(&path) {
+                Some(FolderKind::Parquet) => parquet = true,
+                Some(FolderKind::Csv) => csv = true,
+                Some(FolderKind::Tsv) => tsv = true,
+                None => {}
+            }
+        }
+    }
+    if parquet && (csv || tsv) {
+        bail!("folder mixes parquet and csv files");
+    }
+    if csv && tsv {
+        bail!("folder mixes .csv and .tsv files");
+    }
+    if parquet {
+        return Ok(parquet_glob(dir, false));
+    }
+    if csv {
+        return Ok(delimited_glob(dir, "csv", false));
+    }
+    if tsv {
+        return Ok(delimited_glob(dir, "tsv", false));
+    }
+    if subdirs {
+        let mut budget = 2000u32;
+        if let Some(kind) = first_nested_kind(dir, 8, &mut budget) {
+            return Ok(match kind {
+                FolderKind::Parquet => parquet_glob(dir, true),
+                FolderKind::Csv => delimited_glob(dir, "csv", true),
+                FolderKind::Tsv => delimited_glob(dir, "tsv", true),
+            });
+        }
+    }
+    bail!("no parquet or csv files in this folder")
+}
+
+fn first_nested_kind(dir: &Path, depth: u32, budget: &mut u32) -> Option<FolderKind> {
+    if depth == 0 || *budget == 0 {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = ent.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if let Some(kind) = folder_kind(&path) {
+            return Some(kind);
+        }
+    }
+    for sub in subdirs {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if let Some(kind) = first_nested_kind(&sub, depth - 1, budget) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+fn parquet_glob(dir: &Path, recursive: bool) -> String {
+    let pattern = if recursive {
+        "**/*.parquet"
+    } else {
+        "*.parquet"
+    };
+    format!(
+        "read_parquet('{}', union_by_name := true)",
+        sql_glob(dir, pattern)
+    )
+}
+
+fn delimited_glob(dir: &Path, ext: &str, recursive: bool) -> String {
+    let pattern = if recursive {
+        format!("**/*.{ext}")
+    } else {
+        format!("*.{ext}")
+    };
+    format!(
+        "read_csv_auto('{}', header := true, union_by_name := true)",
+        sql_glob(dir, &pattern)
+    )
+}
+
+fn sql_glob(dir: &Path, pattern: &str) -> String {
+    let mut text = dir.to_string_lossy().replace('\\', "/");
+    if !text.ends_with('/') {
+        text.push('/');
+    }
+    text.push_str(pattern);
+    text.replace('\'', "''")
 }
 
 fn quote_ident(name: &str) -> String {
@@ -689,5 +816,86 @@ mod tests {
             .find(|row| profile.get(row, "column_name") == Some("note"))
             .expect("note");
         assert_eq!(profile.cell(note, "avg"), Some(&Cell::Text(String::new())));
+    }
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_workspace() -> TempDir {
+        let path = std::env::temp_dir().join(format!(
+            "parqview-folder-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    #[test]
+    fn folder_relation_picks_parquet_csv_or_refuses() {
+        let parquet_dir = temp_workspace();
+        std::fs::write(parquet_dir.0.join("a.parquet"), b"").unwrap();
+        std::fs::write(parquet_dir.0.join("b.parquet"), b"").unwrap();
+        let parquet_sql = relation_sql(&parquet_dir.0).expect("parquet folder");
+        assert!(parquet_sql.contains("read_parquet"), "{parquet_sql}");
+        assert!(parquet_sql.contains("*.parquet"), "{parquet_sql}");
+        assert!(!parquet_sql.contains("**"), "{parquet_sql}");
+
+        let csv_dir = temp_workspace();
+        std::fs::write(csv_dir.0.join("a.csv"), "id\n1\n").unwrap();
+        std::fs::write(csv_dir.0.join("b.csv"), "id\n2\n").unwrap();
+        let csv_sql = relation_sql(&csv_dir.0).expect("csv folder");
+        assert!(csv_sql.contains("read_csv_auto"), "{csv_sql}");
+        assert!(csv_sql.contains("*.csv"), "{csv_sql}");
+        assert!(!csv_sql.contains("read_parquet"), "{csv_sql}");
+
+        let nested = temp_workspace();
+        std::fs::create_dir(nested.0.join("part")).unwrap();
+        std::fs::write(nested.0.join("part").join("rows.csv"), "id\n1\n").unwrap();
+        let nested_sql = relation_sql(&nested.0).expect("nested csv");
+        assert!(nested_sql.contains("**/*.csv"), "{nested_sql}");
+        assert!(nested_sql.contains("read_csv_auto"), "{nested_sql}");
+
+        let hive = temp_workspace();
+        std::fs::create_dir(hive.0.join("part")).unwrap();
+        std::fs::write(hive.0.join("part").join("rows.parquet"), b"").unwrap();
+        let hive_sql = relation_sql(&hive.0).expect("nested parquet");
+        assert!(hive_sql.contains("**/*.parquet"), "{hive_sql}");
+
+        let mixed = temp_workspace();
+        std::fs::write(mixed.0.join("a.parquet"), b"").unwrap();
+        std::fs::write(mixed.0.join("b.csv"), "id\n").unwrap();
+        let mixed_err = relation_sql(&mixed.0).expect_err("mixed").to_string();
+        assert!(mixed_err.contains("mixes parquet and csv"), "{mixed_err}");
+
+        let empty = temp_workspace();
+        std::fs::write(empty.0.join("notes.json"), "{}\n").unwrap();
+        let empty_err = relation_sql(&empty.0).expect_err("json only").to_string();
+        assert!(empty_err.contains("no parquet or csv files"), "{empty_err}");
+    }
+
+    #[test]
+    fn csv_folder_glob_counts_every_file() {
+        if std::process::Command::new(duck::duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = temp_workspace();
+        std::fs::write(dir.0.join("a.csv"), "id\n1\n").unwrap();
+        std::fs::write(dir.0.join("b.csv"), "id\n2\n").unwrap();
+        let relation = relation_sql(&dir.0).expect("csv folder");
+        let counted = duck::query_json(&format!("SELECT count(*)::BIGINT AS n FROM {relation}"))
+            .expect("count csv folder");
+        assert_eq!(counted.get(&counted.rows[0], "n"), Some("2"));
     }
 }

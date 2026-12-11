@@ -29,7 +29,7 @@ pub struct DerivedCol {
 
 /// Detect varchar columns that are currency or string-numerics; return derived specs.
 pub fn detect_derived(path: &Path) -> Result<Vec<DerivedCol>> {
-    let base = relation_sql(path);
+    let base = relation_sql(path)?;
     let columns = list_columns(&base)?;
     detect_derived_from(&base, &columns)
 }
@@ -347,8 +347,8 @@ fn sanitize_ident(name: &str) -> String {
 }
 
 /// Public helper for tests / preview SELECT list.
-pub fn select_star_with_derived(path: &Path, derived: &[DerivedCol], limit: u64) -> String {
-    select_star_from(&relation_sql(path), derived, limit)
+pub fn select_star_with_derived(path: &Path, derived: &[DerivedCol], limit: u64) -> Result<String> {
+    Ok(select_star_from(&relation_sql(path)?, derived, limit))
 }
 
 pub fn select_star_from(base: &str, derived: &[DerivedCol], limit: u64) -> String {
@@ -437,7 +437,7 @@ mod tests {
             d.iter().map(|c| &c.name).collect::<Vec<_>>()
         );
         // Smoke the enhanced query returns derived cols.
-        let sql = select_star_with_derived(&p, &d, 3);
+        let sql = select_star_with_derived(&p, &d, 3).expect("sql");
         let r = duck::query_json(&sql).expect("query");
         assert!(
             r.columns.iter().any(|c| c.starts_with("pv_deriv_")),

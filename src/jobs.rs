@@ -192,8 +192,16 @@ pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
         };
     }
 
+    let relation = match describe::relation_sql(&path) {
+        Ok(sql) => sql,
+        Err(e) => {
+            return OpenOutcome::Rejected {
+                message: e.to_string(),
+            };
+        }
+    };
     let mut error = None;
-    if let Err(e) = duck::register_data(&describe::relation_sql(&path)) {
+    if let Err(e) = duck::register_data(&relation) {
         error = Some(format!("open: {e:#}"));
     }
     let columns = derive::list_columns("data").unwrap_or_default();
