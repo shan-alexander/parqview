@@ -321,7 +321,7 @@ mod tests {
                                     .rows
                                     .first()
                                     .and_then(|r| r.first())
-                                    .map(String::as_str),
+                                    .and_then(duck::Cell::as_str),
                                 Some("2")
                             );
                         }

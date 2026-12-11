@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::derive::{self, DerivedCol};
-use crate::duck::{self, path_sql, QueryResult};
+use crate::duck::{self, path_sql, Cell, QueryResult};
 
 #[derive(Debug, Clone)]
 struct ColMeta {
@@ -74,10 +74,13 @@ pub fn describe_table(path: &Path) -> Result<(QueryResult, String)> {
     profile.columns.push("detected_grain".into());
     profile.columns.push("grain_note".into());
     profile.columns.push("derived_cols".into());
+    profile.types.push("VARCHAR".into());
+    profile.types.push("VARCHAR".into());
+    profile.types.push("VARCHAR".into());
     for row in &mut profile.rows {
-        row.push(grain_label.clone());
-        row.push(grain_status.clone());
-        row.push(derive_note.clone());
+        row.push(Cell::Text(grain_label.clone()));
+        row.push(Cell::Text(grain_status.clone()));
+        row.push(Cell::Text(derive_note.clone()));
     }
     if let Some(stats) = grain_stats {
         profile = merge_grain_header(profile, &grain, n, &stats, &grain_status);
@@ -110,32 +113,47 @@ fn merge_grain_header(
     note: &str,
 ) -> QueryResult {
     let cols = profile.columns.clone();
-    let mut r = vec![String::new(); cols.len()];
-    set_col(&cols, &mut r, "metric_type", "grain_summary");
-    set_col(&cols, &mut r, "column_name", &grain.join(" + "));
-    set_col(&cols, &mut r, "data_type", "GRAIN");
-    set_col(&cols, &mut r, "row_count", &n.to_string());
-    set_col(&cols, &mut r, "unique_count", &stats.groups.to_string());
+    let mut r = vec![Cell::Null; cols.len()];
+    set_col(
+        &cols,
+        &mut r,
+        "metric_type",
+        Cell::Text("grain_summary".into()),
+    );
+    set_col(&cols, &mut r, "column_name", Cell::Text(grain.join(" + ")));
+    set_col(&cols, &mut r, "data_type", Cell::Text("GRAIN".into()));
+    set_col(&cols, &mut r, "row_count", Cell::Number(n.to_string()));
+    set_col(
+        &cols,
+        &mut r,
+        "unique_count",
+        Cell::Number(stats.groups.to_string()),
+    );
     if n > 0 {
         set_col(
             &cols,
             &mut r,
             "coverage_rate",
-            &format!("{:.4}", stats.groups as f64 / n as f64),
+            Cell::Number(format!("{:.4}", stats.groups as f64 / n as f64)),
         );
     }
-    set_col(&cols, &mut r, "detected_grain", &grain.join(", "));
-    set_col(&cols, &mut r, "grain_note", note);
+    set_col(
+        &cols,
+        &mut r,
+        "detected_grain",
+        Cell::Text(grain.join(", ")),
+    );
+    set_col(&cols, &mut r, "grain_note", Cell::Text(note.into()));
     let mut header_rows = vec![r];
     header_rows.append(&mut profile.rows);
     profile.rows = header_rows;
     profile
 }
 
-fn set_col(cols: &[String], row: &mut [String], name: &str, val: &str) {
+fn set_col(cols: &[String], row: &mut [Cell], name: &str, val: Cell) {
     if let Some(i) = cols.iter().position(|c| c == name) {
         if i < row.len() {
-            row[i] = val.to_string();
+            row[i] = val;
         }
     }
 }
@@ -208,9 +226,19 @@ fn is_profile_numeric(c: &ColMeta) -> bool {
 
 fn shape_profile(cols: &[ColMeta], agg: &QueryResult) -> QueryResult {
     let row = agg.rows.first();
-    let n = row.and_then(|r| agg.get(r, "n")).unwrap_or("0").to_string();
-    let cell = |name: &str| row.and_then(|r| agg.get(r, name)).unwrap_or("").to_string();
-    let columns = [
+    let n_cell = row
+        .and_then(|r| agg.cell(r, "n"))
+        .filter(|c| !c.is_null())
+        .cloned()
+        .unwrap_or_else(|| Cell::Number("0".into()));
+    // Copy the aggregate cell so a SQL NULL stays null. A stat we never
+    // selected (varchar columns) stays an empty string.
+    let copied = |name: &str| {
+        row.and_then(|r| agg.cell(r, name))
+            .cloned()
+            .unwrap_or(Cell::Null)
+    };
+    let columns: Vec<String> = [
         "metric_type",
         "column_name",
         "data_type",
@@ -227,6 +255,28 @@ fn shape_profile(cols: &[ColMeta], agg: &QueryResult) -> QueryResult {
     .into_iter()
     .map(str::to_string)
     .collect();
+    let types: Vec<String> = columns
+        .iter()
+        .map(|name| {
+            if matches!(
+                name.as_str(),
+                "row_count"
+                    | "unique_count"
+                    | "coverage_rate"
+                    | "avg"
+                    | "min"
+                    | "q25"
+                    | "q50"
+                    | "q75"
+                    | "max"
+            ) {
+                "DOUBLE"
+            } else {
+                "VARCHAR"
+            }
+        })
+        .map(str::to_string)
+        .collect();
     let mut rows = Vec::with_capacity(cols.len());
     for (i, c) in cols.iter().enumerate() {
         let metric = if c.derived {
@@ -242,18 +292,18 @@ fn shape_profile(cols: &[ColMeta], agg: &QueryResult) -> QueryResult {
         let numeric = is_profile_numeric(c);
         let stat = |suffix: &str| {
             if numeric {
-                cell(&format!("{suffix}_{i}"))
+                copied(&format!("{suffix}_{i}"))
             } else {
-                String::new()
+                Cell::Text(String::new())
             }
         };
         rows.push(vec![
-            metric.to_string(),
-            c.name.clone(),
-            dtype_label,
-            n.clone(),
-            cell(&format!("u_{i}")),
-            cell(&format!("cov_{i}")),
+            Cell::Text(metric.to_string()),
+            Cell::Text(c.name.clone()),
+            Cell::Text(dtype_label),
+            n_cell.clone(),
+            copied(&format!("u_{i}")),
+            copied(&format!("cov_{i}")),
             stat("avg"),
             stat("min"),
             stat("q25"),
@@ -264,6 +314,7 @@ fn shape_profile(cols: &[ColMeta], agg: &QueryResult) -> QueryResult {
     }
     QueryResult {
         columns,
+        types,
         row_count_hint: Some(rows.len() as u64),
         rows,
         elapsed_ms: agg.elapsed_ms,
@@ -471,12 +522,14 @@ mod tests {
         let has_id = r
             .rows
             .iter()
-            .any(|row| row.iter().any(|c| c == "company_id"));
+            .any(|row| row.iter().any(|c| c.as_str() == Some("company_id")));
         assert!(has_id, "expected company_id in profile");
         // revenue/assets should spawn currency-related derived profiles
         let has_cur = r.rows.iter().any(|row| {
-            row.iter()
-                .any(|c| c.contains("pv_deriv_") && c.contains("currency"))
+            row.iter().any(|c| {
+                c.as_str()
+                    .is_some_and(|s| s.contains("pv_deriv_") && s.contains("currency"))
+            })
         });
         assert!(
             has_cur || summary.contains("derived"),
@@ -576,5 +629,68 @@ mod tests {
             "profile sql should be one aggregate:\n{}",
             profile.sql
         );
+    }
+
+    #[test]
+    fn profile_keeps_sql_null_distinct_from_an_unselected_stat() {
+        let cols = [
+            ColMeta {
+                name: "id".into(),
+                dtype: "BIGINT".into(),
+                derived: false,
+            },
+            ColMeta {
+                name: "note".into(),
+                dtype: "VARCHAR".into(),
+                derived: false,
+            },
+        ];
+        let agg = QueryResult {
+            columns: vec![
+                "n".into(),
+                "u_0".into(),
+                "cov_0".into(),
+                "avg_0".into(),
+                "min_0".into(),
+                "q25_0".into(),
+                "q50_0".into(),
+                "q75_0".into(),
+                "max_0".into(),
+                "u_1".into(),
+                "cov_1".into(),
+            ],
+            rows: vec![vec![
+                Cell::Number("3".into()),
+                Cell::Number("3".into()),
+                Cell::Number("1".into()),
+                Cell::Null,
+                Cell::Number("1".into()),
+                Cell::Null,
+                Cell::Null,
+                Cell::Null,
+                Cell::Number("9".into()),
+                Cell::Number("2".into()),
+                Cell::Number("1".into()),
+            ]],
+            ..Default::default()
+        };
+        let profile = shape_profile(&cols, &agg);
+        let id = profile
+            .rows
+            .iter()
+            .find(|row| profile.get(row, "column_name") == Some("id"))
+            .expect("id");
+        assert_eq!(profile.cell(id, "avg"), Some(&Cell::Null));
+        assert_eq!(profile.get(id, "min"), Some("1"));
+        assert_eq!(
+            profile.types[profile.columns.iter().position(|c| c == "avg").unwrap()],
+            "DOUBLE"
+        );
+        let note = profile
+            .rows
+            .iter()
+            .find(|row| profile.get(row, "column_name") == Some("note"))
+            .expect("note");
+        assert_eq!(profile.cell(note, "avg"), Some(&Cell::Text(String::new())));
     }
 }

@@ -14,10 +14,36 @@ use serde_json::Value;
 
 use crate::describe::relation_sql;
 
+/// One grid value. Null stays distinct from an empty string.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cell {
+    Null,
+    Text(String),
+    Number(String),
+    Bool(bool),
+}
+
+impl Cell {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Cell::Null => None,
+            Cell::Text(s) | Cell::Number(s) => Some(s.as_str()),
+            Cell::Bool(true) => Some("true"),
+            Cell::Bool(false) => Some("false"),
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Cell::Null)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct QueryResult {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    /// Parallel to `columns`. Empty string means the type was not observed.
+    pub types: Vec<String>,
+    pub rows: Vec<Vec<Cell>>,
     pub row_count_hint: Option<u64>,
     pub elapsed_ms: u128,
     pub sql: String,
@@ -139,9 +165,10 @@ pub fn query_json(sql: &str) -> Result<QueryResult> {
     }
 
     if stdout.is_empty() {
-        let cols = describe_sql_columns(sql);
+        let (columns, types) = describe_sql_columns(sql);
         return Ok(QueryResult {
-            columns: cols,
+            columns,
+            types,
             rows: vec![],
             row_count_hint: Some(0),
             elapsed_ms: start.elapsed().as_millis(),
@@ -158,9 +185,10 @@ pub fn query_json(sql: &str) -> Result<QueryResult> {
     };
 
     if arr.is_empty() {
-        let cols = describe_sql_columns(sql);
+        let (columns, types) = describe_sql_columns(sql);
         return Ok(QueryResult {
-            columns: cols,
+            columns,
+            types,
             rows: vec![],
             row_count_hint: Some(0),
             elapsed_ms: start.elapsed().as_millis(),
@@ -168,27 +196,12 @@ pub fn query_json(sql: &str) -> Result<QueryResult> {
         });
     }
 
-    let mut columns: Vec<String> = Vec::new();
-    if let Value::Object(map) = &arr[0] {
-        columns = map.keys().cloned().collect();
-    }
-
-    let mut rows = Vec::with_capacity(arr.len());
-    for item in &arr {
-        let Value::Object(map) = item else {
-            bail!("expected object rows in JSON array");
-        };
-        let mut row = Vec::with_capacity(columns.len());
-        for c in &columns {
-            let cell = map.get(c).map(json_cell).unwrap_or_default();
-            row.push(pretty_cell(&cell));
-        }
-        rows.push(row);
-    }
-
+    let (columns, rows) = columns_and_rows(&arr)?;
     let n = rows.len() as u64;
+    let types = infer_types(&columns, &rows);
     Ok(QueryResult {
         columns,
+        types,
         rows,
         row_count_hint: Some(n),
         elapsed_ms: start.elapsed().as_millis(),
@@ -196,14 +209,69 @@ pub fn query_json(sql: &str) -> Result<QueryResult> {
     })
 }
 
-fn json_cell(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        other => other.to_string(),
+/// Column order follows the first object's key order (`serde_json` preserve_order).
+fn columns_and_rows(arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<Cell>>)> {
+    let mut columns: Vec<String> = Vec::new();
+    if let Some(Value::Object(map)) = arr.first() {
+        columns = map.keys().cloned().collect();
     }
+
+    let mut rows = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Value::Object(map) = item else {
+            bail!("expected object rows in JSON array");
+        };
+        let mut row = Vec::with_capacity(columns.len());
+        for c in &columns {
+            let cell = match map.get(c) {
+                Some(v) => json_cell(v),
+                None => Cell::Null,
+            };
+            row.push(cell);
+        }
+        rows.push(row);
+    }
+    Ok((columns, rows))
+}
+
+fn json_cell(v: &Value) -> Cell {
+    match v {
+        Value::Null => Cell::Null,
+        Value::Bool(b) => Cell::Bool(*b),
+        Value::Number(n) => Cell::Number(n.to_string()),
+        Value::String(s) => Cell::Text(pretty_cell(s)),
+        other => Cell::Text(pretty_cell(&other.to_string())),
+    }
+}
+
+fn infer_types(columns: &[String], rows: &[Vec<Cell>]) -> Vec<String> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let mut saw_number = false;
+            let mut saw_bool = false;
+            let mut saw_text = false;
+            for row in rows {
+                match row.get(i) {
+                    Some(Cell::Number(_)) => saw_number = true,
+                    Some(Cell::Bool(_)) => saw_bool = true,
+                    Some(Cell::Text(_)) => saw_text = true,
+                    _ => {}
+                }
+            }
+            if saw_text {
+                "VARCHAR"
+            } else if saw_number && !saw_bool {
+                "DOUBLE"
+            } else if saw_bool && !saw_number {
+                "BOOLEAN"
+            } else {
+                ""
+            }
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Pretty-print JSON object/array strings; leave other cells unchanged.
@@ -239,6 +307,7 @@ pub fn count_file(path: &Path) -> Result<u64> {
         .rows
         .first()
         .and_then(|row| row.first())
+        .and_then(Cell::as_str)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     Ok(n)
@@ -263,7 +332,7 @@ impl QueryResult {
         for row in &self.rows {
             let line: Vec<String> = row
                 .iter()
-                .map(|c| c.replace(['\t', '\n', '\r'], " "))
+                .map(|c| c.as_str().unwrap_or("").replace(['\t', '\n', '\r'], " "))
                 .collect();
             out.push_str(&line.join("\t"));
             out.push('\n');
@@ -272,39 +341,54 @@ impl QueryResult {
     }
 
     /// Look up a cell by column name (stable across DuckDB JSON key ordering).
-    pub fn get<'a>(&self, row: &'a [String], col: &str) -> Option<&'a str> {
+    pub fn cell<'a>(&self, row: &'a [Cell], col: &str) -> Option<&'a Cell> {
         let i = self.columns.iter().position(|c| c == col)?;
-        row.get(i).map(|s| s.as_str())
+        row.get(i)
     }
 
-    pub fn get_u64(&self, row: &[String], col: &str) -> Option<u64> {
+    /// Text of a cell. SQL NULL and a missing column are both `None`.
+    pub fn get<'a>(&self, row: &'a [Cell], col: &str) -> Option<&'a str> {
+        self.cell(row, col).and_then(Cell::as_str)
+    }
+
+    pub fn get_u64(&self, row: &[Cell], col: &str) -> Option<u64> {
         self.get(row, col)?.parse().ok()
     }
 }
 
-fn describe_sql_columns(sql: &str) -> Vec<String> {
-    let desc_sql = format!("SELECT column_name FROM (DESCRIBE ({sql}))");
+/// Names and DuckDB types in DESCRIBE order. Used when a query returns no rows,
+/// so JSON key order cannot be observed.
+fn describe_sql_columns(sql: &str) -> (Vec<String>, Vec<String>) {
+    let desc_sql = format!("SELECT column_name, column_type FROM (DESCRIBE ({sql}))");
     let mut cmd = Command::new(duckdb_bin());
     cmd.args(["-json", "-c", &desc_sql]);
     let Ok(out) = run_duckdb(cmd, "describe columns".into()) else {
-        return vec![];
+        return (vec![], vec![]);
     };
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if stdout.is_empty() {
-        return vec![];
+        return (vec![], vec![]);
     }
     let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&stdout) else {
-        return vec![];
+        return (vec![], vec![]);
     };
     let mut cols = Vec::new();
+    let mut types = Vec::new();
     for item in arr {
-        if let Value::Object(map) = item {
-            if let Some(Value::String(c)) = map.get("column_name") {
-                cols.push(c.clone());
-            }
-        }
+        let Value::Object(map) = item else {
+            continue;
+        };
+        let Some(Value::String(c)) = map.get("column_name") else {
+            continue;
+        };
+        cols.push(c.clone());
+        let ty = match map.get("column_type") {
+            Some(Value::String(t)) => t.clone(),
+            _ => String::new(),
+        };
+        types.push(ty);
     }
-    cols
+    (cols, types)
 }
 
 fn run_duckdb(mut cmd: Command, context: String) -> Result<Output> {
@@ -467,6 +551,65 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(out.stdout.len() > 100_000, "len {}", out.stdout.len());
+    }
+
+    #[test]
+    fn json_object_keeps_key_order_and_nulls() {
+        let val: Value =
+            serde_json::from_str(r#"[{"b":2,"a":1,"z":null,"empty":"","flag":true}]"#).unwrap();
+        let Value::Array(arr) = val else {
+            panic!("expected array");
+        };
+        let (columns, rows) = columns_and_rows(&arr).unwrap();
+        let types = infer_types(&columns, &rows);
+        assert_eq!(columns, ["b", "a", "z", "empty", "flag"]);
+        assert_eq!(rows[0][0], Cell::Number("2".into()));
+        assert_eq!(rows[0][1], Cell::Number("1".into()));
+        assert_eq!(rows[0][2], Cell::Null);
+        assert_eq!(rows[0][3], Cell::Text(String::new()));
+        assert_eq!(rows[0][4], Cell::Bool(true));
+        assert_eq!(types[0], "DOUBLE");
+        assert_eq!(types[1], "DOUBLE");
+        assert_eq!(types[2], "");
+        assert_eq!(types[3], "VARCHAR");
+        assert_eq!(types[4], "BOOLEAN");
+    }
+
+    #[test]
+    fn tsv_writes_null_as_an_empty_field() {
+        let r = QueryResult {
+            columns: vec!["a".into(), "b".into()],
+            types: vec!["VARCHAR".into(), "VARCHAR".into()],
+            rows: vec![vec![Cell::Null, Cell::Text(String::new())]],
+            ..Default::default()
+        };
+        assert_eq!(r.to_tsv(), "a\tb\n\t\n");
+        assert_eq!(r.get(&r.rows[0], "a"), None);
+        assert_eq!(r.get(&r.rows[0], "b"), Some(""));
+    }
+
+    #[test]
+    fn empty_result_keeps_describe_order_and_types() {
+        if Command::new(duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let r = query_json("SELECT 1 AS b, 'x' AS a LIMIT 0").expect("query");
+        assert_eq!(r.columns, ["b", "a"]);
+        assert!(r.rows.is_empty());
+        assert!(
+            r.types[0].to_ascii_lowercase().contains("int"),
+            "b type {}",
+            r.types[0]
+        );
+        assert!(
+            r.types[1].to_ascii_uppercase().contains("VARCHAR"),
+            "a type {}",
+            r.types[1]
+        );
     }
 
     fn slow_command() -> Command {

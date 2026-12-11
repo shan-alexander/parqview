@@ -7,7 +7,7 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 use crate::derive::{self, DerivedCol};
-use crate::duck::{self, QueryResult};
+use crate::duck::{self, Cell, QueryResult};
 use crate::jobs::{self, JobKind, JobOutput, LoadedFile, OpenOutcome, Runtime};
 use crate::theme;
 use crate::tree::{FolderTree, TreeAction};
@@ -524,10 +524,12 @@ impl eframe::App for ParqApp {
                             if let Some(schema) = &self.schema {
                                 for row in &schema.rows {
                                     if row.len() >= 2 {
-                                        let col_name = &row[0];
-                                        let col_type = &row[1];
+                                        let Some(col_name) = row[0].as_str() else {
+                                            continue;
+                                        };
+                                        let col_type = row[1].as_str().unwrap_or("");
                                         let derived_col =
-                                            self.derived.iter().find(|d| d.name == *col_name);
+                                            self.derived.iter().find(|d| d.name == col_name);
 
                                         ui.horizontal(|ui| {
                                             let lbl = ui.label(
@@ -553,7 +555,7 @@ impl eframe::App for ParqApp {
                                                     let type_str = if let Some(d) = derived_col {
                                                         d.data_type_label()
                                                     } else {
-                                                        col_type.as_str()
+                                                        col_type
                                                     };
                                                     let type_text = egui::RichText::new(type_str)
                                                         .small()
@@ -699,27 +701,7 @@ impl eframe::App for ParqApp {
                                     let r = row.index();
                                     for cell in &rows[r] {
                                         row.col(|ui| {
-                                            // Multi-line JSON pretty cells: show first line + …
-                                            let display = if cell.contains('\n') {
-                                                let first = cell.lines().next().unwrap_or("");
-                                                if cell.lines().count() > 1 {
-                                                    format!("{first} …")
-                                                } else {
-                                                    first.to_string()
-                                                }
-                                            } else if cell.chars().count() > 120 {
-                                                let t: String = cell.chars().take(120).collect();
-                                                format!("{t}…")
-                                            } else if cell.is_empty() {
-                                                "∅".into()
-                                            } else {
-                                                cell.clone()
-                                            };
-                                            let color = if cell.is_empty() {
-                                                theme::TEXT_MUTED
-                                            } else {
-                                                theme::TEXT
-                                            };
+                                            let (display, color, hover) = cell_face(cell);
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(display)
@@ -728,13 +710,42 @@ impl eframe::App for ParqApp {
                                                 )
                                                 .truncate(),
                                             )
-                                            .on_hover_text(cell);
+                                            .on_hover_text(hover);
                                         });
                                     }
                                 });
                             });
                     });
             });
+    }
+}
+
+/// Shown text, color, and hover for one grid cell.
+fn cell_face(cell: &Cell) -> (String, egui::Color32, String) {
+    match cell {
+        Cell::Null => ("null".to_string(), theme::TEXT_MUTED, "null".to_string()),
+        Cell::Bool(b) => {
+            let s = if *b { "true" } else { "false" }.to_string();
+            (s.clone(), theme::TEXT, s)
+        }
+        Cell::Text(s) if s.is_empty() => ("∅".to_string(), theme::TEXT_MUTED, String::new()),
+        Cell::Text(s) | Cell::Number(s) => (preview_line(s), theme::TEXT, s.clone()),
+    }
+}
+
+fn preview_line(cell: &str) -> String {
+    if cell.contains('\n') {
+        let first = cell.lines().next().unwrap_or("");
+        if cell.lines().count() > 1 {
+            format!("{first} …")
+        } else {
+            first.to_string()
+        }
+    } else if cell.chars().count() > 120 {
+        let t: String = cell.chars().take(120).collect();
+        format!("{t}…")
+    } else {
+        cell.to_string()
     }
 }
 
@@ -829,7 +840,7 @@ mod tests {
             .as_ref()
             .and_then(|r| r.rows.first())
             .and_then(|row| row.first())
-            .map(String::as_str);
+            .and_then(Cell::as_str);
         assert_eq!(cell, Some("7"));
     }
 }
