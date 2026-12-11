@@ -30,7 +30,13 @@ pub struct DerivedCol {
 /// Detect varchar columns that are currency or string-numerics; return derived specs.
 pub fn detect_derived(path: &Path) -> Result<Vec<DerivedCol>> {
     let base = relation_sql(path);
-    let cols = varchar_columns(&base)?;
+    let columns = list_columns(&base)?;
+    detect_derived_from(&base, &columns)
+}
+
+/// Classify `columns` (from one DESCRIBE) without describing `base` again.
+pub fn detect_derived_from(base: &str, columns: &[(String, String)]) -> Result<Vec<DerivedCol>> {
+    let cols = text_column_names(columns);
     if cols.is_empty() {
         return Ok(vec![]);
     }
@@ -284,32 +290,43 @@ fn plain_numeric_match_sql(col: &str) -> String {
     )
 }
 
-fn varchar_columns(source: &str) -> Result<Vec<String>> {
+/// Column name and DuckDB type for `source`, in DESCRIBE order.
+pub fn list_columns(source: &str) -> Result<Vec<(String, String)>> {
     let sql = format!("SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {source})");
     let r = duck::query_json(&sql)?;
     let mut out = Vec::new();
-    for row in r.rows {
-        if row.len() < 2 {
+    for row in &r.rows {
+        let Some(name) = r.get(row, "column_name") else {
+            continue;
+        };
+        if name.is_empty() {
             continue;
         }
-        let dt = row[1].to_ascii_lowercase();
-        if dt.contains('[')
-            || dt.contains("list")
-            || dt.contains("array")
-            || dt.contains("struct")
-            || dt.contains("map")
-        {
-            continue;
-        }
-        if dt.contains("varchar")
-            || dt.contains("string")
-            || dt.contains("text")
-            || dt.contains("json")
-        {
-            out.push(row[0].clone());
-        }
+        let dtype = r.get(row, "column_type").unwrap_or("").to_string();
+        out.push((name.to_string(), dtype));
     }
     Ok(out)
+}
+
+fn text_column_names(columns: &[(String, String)]) -> Vec<String> {
+    columns
+        .iter()
+        .filter(|(_, dtype)| is_text_type(dtype))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn is_text_type(dtype: &str) -> bool {
+    let dt = dtype.to_ascii_lowercase();
+    if dt.contains('[')
+        || dt.contains("list")
+        || dt.contains("array")
+        || dt.contains("struct")
+        || dt.contains("map")
+    {
+        return false;
+    }
+    dt.contains("varchar") || dt.contains("string") || dt.contains("text") || dt.contains("json")
 }
 
 fn quote_ident(name: &str) -> String {

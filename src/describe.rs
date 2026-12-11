@@ -16,75 +16,50 @@ struct ColMeta {
 }
 
 /// Run full intelligent describe for a tabular file path.
+///
+/// One DESCRIBE, one derived-column sample, one aggregate over every column,
+/// and one grain check. The aggregate replaces a per-column `UNION ALL`.
 pub fn describe_table(path: &Path) -> Result<(QueryResult, String)> {
-    let derived = derive::detect_derived(path).unwrap_or_default();
+    let base = relation_sql(path);
+    let described = derive::list_columns(&base)?;
+    let derived = derive::detect_derived_from(&base, &described).unwrap_or_default();
     let source = derive::enhanced_relation(path, &derived);
-
-    let mut cols = column_metas(&source)?;
-    // Tag derived columns by name.
-    for c in &mut cols {
-        c.derived = c.name.starts_with("pv_deriv_");
-    }
+    let cols = column_metas_from(&described, &derived);
     if cols.is_empty() {
         bail!("no columns found");
     }
 
-    let n = duck::query_json(&format!("SELECT count(*)::BIGINT AS n FROM {source}"))?
+    let agg =
+        duck::query_json(&profile_aggregate_sql(&source, &cols)).context("column profile query")?;
+    let n = agg
         .rows
         .first()
-        .and_then(|r| r.first())
+        .and_then(|row| agg.get(row, "n"))
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
     if n == 0 {
-        let mut parts = Vec::new();
-        for c in &cols {
-            parts.push(column_profile_select(&source, c));
-        }
-        let profile_sql = parts.join("\nUNION ALL\n");
-        let profile = duck::query_json(&profile_sql).context("column profile query")?;
+        let profile = shape_profile(&cols, &agg);
         let physical_cols = cols.iter().filter(|c| !c.derived).count();
         let summary = format!("describe · 0 rows · {physical_cols} cols · (empty table)");
         return Ok((profile, summary));
     }
 
-    // Grain detection only on physical (non-derived) columns.
     let physical: Vec<ColMeta> = cols.iter().filter(|c| !c.derived).cloned().collect();
-    let mut uniq_queries = Vec::new();
-    for c in &physical {
-        let qn = quote_ident(&c.name);
-        uniq_queries.push(format!(
-            "SELECT {} AS col, count(DISTINCT {qn})::BIGINT AS u FROM {source}",
-            sql_string(&c.name)
-        ));
-    }
-    let uniq_sql = uniq_queries.join(" UNION ALL ");
-    let uniq_res = duck::query_json(&uniq_sql)?;
-    let mut unique_map: Vec<(String, u64)> = Vec::new();
-    for row in &uniq_res.rows {
-        if row.len() >= 2 {
-            let u: u64 = row[1].parse().unwrap_or(0);
-            unique_map.push((row[0].clone(), u));
-        }
-    }
-
+    let unique_map = unique_counts(&cols, &agg);
     let grain = detect_grain(&physical, &unique_map, n);
-    let grain_status = validate_grain(&source, &grain, n)?;
-
-    // Column profile UNION ALL — includes ethereal derives.
-    let mut parts = Vec::new();
-    for c in &cols {
-        parts.push(column_profile_select(&source, c));
-    }
-    let profile_sql = parts.join("\nUNION ALL\n");
-    let mut profile = duck::query_json(&profile_sql).context("column profile query")?;
+    let grain_stats = if grain.is_empty() {
+        None
+    } else {
+        query_grain(&source, &grain)?
+    };
+    let grain_status = grain_note(&grain, grain_stats.as_ref(), n);
 
     let grain_label = if grain.is_empty() {
         "(none detected)".to_string()
     } else {
         grain.join(", ")
     };
-
     let derive_note = if derived.is_empty() {
         "none".into()
     } else {
@@ -95,6 +70,7 @@ pub fn describe_table(path: &Path) -> Result<(QueryResult, String)> {
             .join(", ")
     };
 
+    let mut profile = shape_profile(&cols, &agg);
     profile.columns.push("detected_grain".into());
     profile.columns.push("grain_note".into());
     profile.columns.push("derived_cols".into());
@@ -103,18 +79,15 @@ pub fn describe_table(path: &Path) -> Result<(QueryResult, String)> {
         row.push(grain_status.clone());
         row.push(derive_note.clone());
     }
-
-    if !grain.is_empty() {
-        let grain_sql = grain_groupby_summary(&source, &grain, n);
-        if let Ok(g) = duck::query_json(&grain_sql) {
-            profile = merge_grain_header(profile, &grain, &g, &grain_status);
-        }
+    if let Some(stats) = grain_stats {
+        profile = merge_grain_header(profile, &grain, n, &stats, &grain_status);
     }
+    profile.row_count_hint = Some(profile.rows.len() as u64);
 
-    let n_derived = derived.len();
     let summary = format!(
-        "describe · {n} rows · {} cols (+{n_derived} derived) · grain: {grain_label} · {grain_status}",
-        physical.len()
+        "describe · {n} rows · {} cols (+{} derived) · grain: {grain_label} · {grain_status}",
+        physical.len(),
+        derived.len()
     );
     Ok((profile, summary))
 }
@@ -124,33 +97,36 @@ pub fn detect_derived_for(path: &Path) -> Result<Vec<DerivedCol>> {
     derive::detect_derived(path)
 }
 
+struct GrainStats {
+    groups: u64,
+    max_per: u64,
+}
+
 fn merge_grain_header(
     mut profile: QueryResult,
     grain: &[String],
-    grain_q: &QueryResult,
+    n: u64,
+    stats: &GrainStats,
     note: &str,
 ) -> QueryResult {
     let cols = profile.columns.clone();
-    let mut header_rows = Vec::new();
-
     let mut r = vec![String::new(); cols.len()];
     set_col(&cols, &mut r, "metric_type", "grain_summary");
     set_col(&cols, &mut r, "column_name", &grain.join(" + "));
     set_col(&cols, &mut r, "data_type", "GRAIN");
-    if let Some(gr) = grain_q.rows.first() {
-        let total = grain_q.get(gr, "row_count").unwrap_or("");
-        let uniq = grain_q.get(gr, "unique_count").unwrap_or("");
-        set_col(&cols, &mut r, "row_count", total);
-        set_col(&cols, &mut r, "unique_count", uniq);
-        if let (Ok(t), Ok(u)) = (total.parse::<f64>(), uniq.parse::<f64>()) {
-            if t > 0.0 {
-                set_col(&cols, &mut r, "coverage_rate", &format!("{:.4}", u / t));
-            }
-        }
+    set_col(&cols, &mut r, "row_count", &n.to_string());
+    set_col(&cols, &mut r, "unique_count", &stats.groups.to_string());
+    if n > 0 {
+        set_col(
+            &cols,
+            &mut r,
+            "coverage_rate",
+            &format!("{:.4}", stats.groups as f64 / n as f64),
+        );
     }
     set_col(&cols, &mut r, "detected_grain", &grain.join(", "));
     set_col(&cols, &mut r, "grain_note", note);
-    header_rows.push(r);
+    let mut header_rows = vec![r];
     header_rows.append(&mut profile.rows);
     profile.rows = header_rows;
     profile
@@ -164,74 +140,152 @@ fn set_col(cols: &[String], row: &mut [String], name: &str, val: &str) {
     }
 }
 
-fn column_metas(source: &str) -> Result<Vec<ColMeta>> {
-    let sql = format!("SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {source})");
-    let r = duck::query_json(&sql)?;
-    let mut out = Vec::new();
-    for row in r.rows {
-        if row.len() >= 2 {
-            out.push(ColMeta {
-                name: row[0].clone(),
-                dtype: row[1].clone(),
-                derived: false,
-            });
-        }
+fn column_metas_from(described: &[(String, String)], derived: &[DerivedCol]) -> Vec<ColMeta> {
+    let mut cols: Vec<ColMeta> = described
+        .iter()
+        .map(|(name, dtype)| ColMeta {
+            name: name.clone(),
+            dtype: dtype.clone(),
+            derived: false,
+        })
+        .collect();
+    for d in derived {
+        let dtype = match &d.kind {
+            derive::DerivedKind::CurrencySymbol { .. } => "VARCHAR",
+            derive::DerivedKind::CurrencyValue { .. }
+            | derive::DerivedKind::NumericFromString { .. } => "DOUBLE",
+        };
+        cols.push(ColMeta {
+            name: d.name.clone(),
+            dtype: dtype.to_string(),
+            derived: true,
+        });
     }
-    Ok(out)
+    cols
 }
 
-fn column_profile_select(source: &str, c: &ColMeta) -> String {
-    let qn = quote_ident(&c.name);
-    let filled = filled_predicate(&qn, &c.dtype);
-    // Currency *symbol* cols are categorical; currency *value* / string-numeric derives are numeric.
+/// One SELECT: row count, distinct counts, coverage, and numeric stats.
+fn profile_aggregate_sql(source: &str, cols: &[ColMeta]) -> String {
+    let mut parts = vec!["count(*)::BIGINT AS n".to_string()];
+    for (i, c) in cols.iter().enumerate() {
+        let qn = quote_ident(&c.name);
+        let filled = filled_predicate(&qn, &c.dtype);
+        parts.push(format!("count(DISTINCT {qn})::BIGINT AS u_{i}"));
+        parts.push(format!(
+            "round(count(*) FILTER (WHERE {filled})::DOUBLE / nullif(count(*), 0), 4) AS cov_{i}"
+        ));
+        if is_profile_numeric(c) {
+            parts.push(format!(
+                "round(avg(try_cast({qn} AS DOUBLE)), 6) AS avg_{i}"
+            ));
+            parts.push(format!("min(try_cast({qn} AS DOUBLE)) AS min_{i}"));
+            parts.push(format!(
+                "round(quantile_cont(try_cast({qn} AS DOUBLE), 0.25), 6) AS q25_{i}"
+            ));
+            parts.push(format!(
+                "round(quantile_cont(try_cast({qn} AS DOUBLE), 0.50), 6) AS q50_{i}"
+            ));
+            parts.push(format!(
+                "round(quantile_cont(try_cast({qn} AS DOUBLE), 0.75), 6) AS q75_{i}"
+            ));
+            parts.push(format!("max(try_cast({qn} AS DOUBLE)) AS max_{i}"));
+        }
+    }
+    format!("SELECT {} FROM {source}", parts.join(", "))
+}
+
+fn is_profile_numeric(c: &ColMeta) -> bool {
     let is_currency_symbol = c.name == "pv_deriv_currency"
         || (c.name.ends_with("_currency") && !c.name.ends_with("_currency_value"));
-    let is_num = if is_currency_symbol {
+    if is_currency_symbol {
         false
     } else {
         is_numeric_type(&c.dtype)
             || c.name.contains("currency_value")
             || (c.derived && c.name.starts_with("pv_deriv_"))
-    };
+    }
+}
 
-    let metric = if c.derived {
-        "derived_profile"
-    } else {
-        "column_profile"
-    };
+fn shape_profile(cols: &[ColMeta], agg: &QueryResult) -> QueryResult {
+    let row = agg.rows.first();
+    let n = row.and_then(|r| agg.get(r, "n")).unwrap_or("0").to_string();
+    let cell = |name: &str| row.and_then(|r| agg.get(r, name)).unwrap_or("").to_string();
+    let columns = [
+        "metric_type",
+        "column_name",
+        "data_type",
+        "row_count",
+        "unique_count",
+        "coverage_rate",
+        "avg",
+        "min",
+        "q25",
+        "q50",
+        "q75",
+        "max",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let mut rows = Vec::with_capacity(cols.len());
+    for (i, c) in cols.iter().enumerate() {
+        let metric = if c.derived {
+            "derived_profile"
+        } else {
+            "column_profile"
+        };
+        let dtype_label = if c.derived {
+            format!("{} (derived)", c.dtype)
+        } else {
+            c.dtype.clone()
+        };
+        let numeric = is_profile_numeric(c);
+        let stat = |suffix: &str| {
+            if numeric {
+                cell(&format!("{suffix}_{i}"))
+            } else {
+                String::new()
+            }
+        };
+        rows.push(vec![
+            metric.to_string(),
+            c.name.clone(),
+            dtype_label,
+            n.clone(),
+            cell(&format!("u_{i}")),
+            cell(&format!("cov_{i}")),
+            stat("avg"),
+            stat("min"),
+            stat("q25"),
+            stat("q50"),
+            stat("q75"),
+            stat("max"),
+        ]);
+    }
+    QueryResult {
+        columns,
+        row_count_hint: Some(rows.len() as u64),
+        rows,
+        elapsed_ms: agg.elapsed_ms,
+        sql: agg.sql.clone(),
+    }
+}
 
-    let extra = if is_num {
-        format!(
-            "round(avg(try_cast({qn} AS DOUBLE)), 6) AS avg, \
-             min(try_cast({qn} AS DOUBLE)) AS min, \
-             round(quantile_cont(try_cast({qn} AS DOUBLE), 0.25), 6) AS q25, \
-             round(quantile_cont(try_cast({qn} AS DOUBLE), 0.50), 6) AS q50, \
-             round(quantile_cont(try_cast({qn} AS DOUBLE), 0.75), 6) AS q75, \
-             max(try_cast({qn} AS DOUBLE)) AS max"
-        )
-    } else {
-        "NULL AS avg, NULL AS min, NULL AS q25, NULL AS q50, NULL AS q75, NULL AS max".into()
+fn unique_counts(cols: &[ColMeta], agg: &QueryResult) -> Vec<(String, u64)> {
+    let Some(row) = agg.rows.first() else {
+        return Vec::new();
     };
-
-    let dtype_label = if c.derived {
-        format!("{} (derived)", c.dtype)
-    } else {
-        c.dtype.clone()
-    };
-
-    format!(
-        "SELECT \
-            '{metric}' AS metric_type, \
-            {} AS column_name, \
-            {} AS data_type, \
-            count(*)::BIGINT AS row_count, \
-            count(DISTINCT {qn})::BIGINT AS unique_count, \
-            round(count(*) FILTER (WHERE {filled})::DOUBLE / nullif(count(*), 0), 4) AS coverage_rate, \
-            {extra} \
-         FROM {source}",
-        sql_string(&c.name),
-        sql_string(&dtype_label),
-    )
+    cols.iter()
+        .enumerate()
+        .filter(|(_, c)| !c.derived)
+        .map(|(i, c)| {
+            let u = agg
+                .get(row, &format!("u_{i}"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (c.name.clone(), u)
+        })
+        .collect()
 }
 
 fn filled_predicate(qn: &str, dtype: &str) -> String {
@@ -325,41 +379,39 @@ fn detect_grain(cols: &[ColMeta], unique_map: &[(String, u64)], n: u64) -> Vec<S
     pair
 }
 
-fn validate_grain(source: &str, grain: &[String], n: u64) -> Result<String> {
-    if grain.is_empty() {
-        return Ok("no unique grain found (approx or multi-col needed)".into());
-    }
+fn query_grain(source: &str, grain: &[String]) -> Result<Option<GrainStats>> {
     let ge: Vec<String> = grain.iter().map(|c| quote_ident(c)).collect();
     let ge = ge.join(", ");
     let sql = format!(
         "SELECT \
-            {n}::BIGINT AS row_count, \
             (SELECT count(*) FROM (SELECT 1 FROM {source} GROUP BY {ge}))::BIGINT AS grain_groups, \
             (SELECT max(c) FROM (SELECT count(*)::BIGINT AS c FROM {source} GROUP BY {ge}))::BIGINT AS max_per_group"
     );
     let r = duck::query_json(&sql)?;
-    if let Some(row) = r.rows.first() {
-        let groups = r.get_u64(row, "grain_groups").unwrap_or(0);
-        let max_per = r.get_u64(row, "max_per_group").unwrap_or(0);
-        if groups == n && max_per <= 1 {
-            return Ok("unique grain (1 row per key)".into());
-        }
-        return Ok(format!(
-            "approx grain · {groups} groups · max {max_per} rows/group"
-        ));
-    }
-    Ok("grain validated".into())
+    let Some(row) = r.rows.first() else {
+        return Ok(None);
+    };
+    Ok(Some(GrainStats {
+        groups: r.get_u64(row, "grain_groups").unwrap_or(0),
+        max_per: r.get_u64(row, "max_per_group").unwrap_or(0),
+    }))
 }
 
-fn grain_groupby_summary(source: &str, grain: &[String], n: u64) -> String {
-    let ge: Vec<String> = grain.iter().map(|c| quote_ident(c)).collect();
-    let ge = ge.join(", ");
-    format!(
-        "SELECT \
-            {n}::BIGINT AS row_count, \
-            (SELECT count(*) FROM (SELECT 1 FROM {source} GROUP BY {ge}))::BIGINT AS unique_count, \
-            (SELECT max(c) FROM (SELECT count(*)::BIGINT AS c FROM {source} GROUP BY {ge}))::BIGINT AS max_rows_per_grain"
-    )
+fn grain_note(grain: &[String], stats: Option<&GrainStats>, n: u64) -> String {
+    if grain.is_empty() {
+        return "no unique grain found (approx or multi-col needed)".into();
+    }
+    let Some(stats) = stats else {
+        return "grain validated".into();
+    };
+    if stats.groups == n && stats.max_per <= 1 {
+        "unique grain (1 row per key)".into()
+    } else {
+        format!(
+            "approx grain · {} groups · max {} rows/group",
+            stats.groups, stats.max_per
+        )
+    }
 }
 
 /// DuckDB relation expression for a path (handles jsonl, directories, and single files).
@@ -400,10 +452,6 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn sql_string(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,7 +468,10 @@ mod tests {
         let (r, summary) = describe_table(&p).expect("describe");
         assert!(!r.rows.is_empty(), "expected profile rows");
         assert!(summary.contains("grain"), "{summary}");
-        let has_id = r.rows.iter().any(|row| row.iter().any(|c| c == "company_id"));
+        let has_id = r
+            .rows
+            .iter()
+            .any(|row| row.iter().any(|c| c == "company_id"));
         assert!(has_id, "expected company_id in profile");
         // revenue/assets should spawn currency-related derived profiles
         let has_cur = r.rows.iter().any(|row| {
@@ -445,5 +496,85 @@ mod tests {
         let (r, summary) = describe_table(&p).expect("describe dir");
         assert!(!r.rows.is_empty(), "expected profile rows");
         assert!(summary.contains("describe"), "{summary}");
+    }
+
+    #[test]
+    fn profile_aggregate_is_a_single_select() {
+        let cols = [
+            ColMeta {
+                name: "id".into(),
+                dtype: "BIGINT".into(),
+                derived: false,
+            },
+            ColMeta {
+                name: "revenue".into(),
+                dtype: "VARCHAR".into(),
+                derived: false,
+            },
+        ];
+        let sql = profile_aggregate_sql("read_csv_auto('t.csv')", &cols);
+        assert_eq!(sql.matches("SELECT").count(), 1, "{sql}");
+        assert!(!sql.contains("UNION"));
+        assert!(sql.contains("AS u_0"));
+        assert!(sql.contains("AS u_1"));
+        assert!(sql.contains("AS avg_0"));
+        assert!(!sql.contains("AS avg_1"), "varchar revenue is not numeric");
+    }
+
+    #[test]
+    fn describe_csv_profiles_grain_and_currency_in_one_pass() {
+        let path = std::env::temp_dir().join(format!(
+            "parqview-describe-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "id,revenue\n\
+             1,\"$10\"\n\
+             2,\"€20\"\n\
+             3,\"$30\"\n\
+             4,\"€40\"\n\
+             5,\"$50\"\n",
+        )
+        .unwrap();
+        if std::process::Command::new(duck::duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let (profile, summary) = describe_table(&path).expect("describe");
+        let _ = std::fs::remove_file(&path);
+        assert!(summary.contains("5 rows"), "{summary}");
+        assert!(summary.contains("unique grain"), "{summary}");
+        assert!(summary.contains("id"), "expected id grain, {summary}");
+        let names: Vec<&str> = profile
+            .rows
+            .iter()
+            .filter_map(|row| profile.get(row, "column_name"))
+            .collect();
+        assert!(names.iter().any(|n| *n == "id"), "{names:?}");
+        assert!(names.iter().any(|n| *n == "revenue"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n.contains("currency")),
+            "expected a currency derive, {names:?}"
+        );
+        let id_row = profile
+            .rows
+            .iter()
+            .find(|row| profile.get(row, "column_name") == Some("id"))
+            .expect("id row");
+        assert_eq!(profile.get(id_row, "unique_count"), Some("5"));
+        assert!(
+            profile.sql.matches("SELECT").count() >= 1 && !profile.sql.contains("UNION"),
+            "profile sql should be one aggregate:\n{}",
+            profile.sql
+        );
     }
 }
