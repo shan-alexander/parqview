@@ -14,12 +14,14 @@ Inspired by [Duckling](https://github.com/l1xnan/duckling) (browse data + SQL), 
 
 ## Features
 
-- **Folder tree** — only shows `.parquet` / `.csv` / `.tsv` / `.json` / `.jsonl` / `.sql` (+ dirs to navigate)
+- **Folder tree** — only shows `.parquet` / `.csv` / `.tsv` / `.json` / `.jsonl` / `.sql` (+ dirs to navigate). Drag a file or folder onto the window.
 - **Schema panel** — column names + types (independent scroll)
-- **Results grid** — own scroll via TableBuilder
-- **SQL editor** — own scroll; Run / Ctrl+Enter; `.sql` files load into the editor
+- **Results grid** — Data and Profile tabs. Describe keeps the preview. Click a column header to sort the whole result before the row limit; shift-click adds a secondary sort, and shift-clicking that column again goes ascending, descending, then off.
+- **SQL editor** — own scroll; Run / Ctrl+Enter; `.sql` files load into the editor. Recent statements stay in History. The editor can fold down to its toolbar.
 - **Wayland-first** (set `PARQVIEW_X11=1` only if you need X11 fallback)
 - Dark aesthetic polish (accent panels, floating scrollbars)
+
+File paths are sent to DuckDB with forward slashes. Currency and numeric-string columns stay off until you check **derive**.
 
 ## Requirements & Platform Support
 
@@ -82,6 +84,8 @@ parqview /mnt/datalake/
 
 # Open a specific file directly:
 parqview path/to/dataset.parquet
+
+# Or drop a file or folder onto the window.
 
 # Local launcher script (handles Nix environment & display settings):
 ./run.sh [path/to/data_dir_or_file]

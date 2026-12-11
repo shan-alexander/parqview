@@ -235,6 +235,69 @@ impl ParqApp {
         });
     }
 
+    fn take_drops(&mut self, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        if paths.is_empty() {
+            let nameless = ctx.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .any(|file| file.path.is_none())
+            });
+            if nameless {
+                self.fail_now("that drop has no filesystem path".into());
+            }
+            return;
+        }
+        if let Some(path) = paths.into_iter().next() {
+            self.accept_drop(path);
+        }
+    }
+
+    fn accept_drop(&mut self, path: PathBuf) {
+        match classify_drop(&path) {
+            DropChoice::Root => self.tree.set_root(path),
+            DropChoice::LoadSql => {
+                self.reveal_in_tree(&path);
+                self.load_sql_file(path);
+            }
+            DropChoice::OpenData => {
+                self.reveal_in_tree(&path);
+                self.open_data_file(path);
+            }
+            DropChoice::Reject => self.fail_now(format!(
+                "unsupported file (want parquet/csv/json/jsonl/sql): {}",
+                path.display()
+            )),
+        }
+    }
+
+    /// Point the tree at a dropped file's folder when it is outside the current root.
+    fn reveal_in_tree(&mut self, path: &std::path::Path) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if !parent.is_dir() {
+            return;
+        }
+        let inside = self
+            .tree
+            .root
+            .as_ref()
+            .is_some_and(|root| path.starts_with(root));
+        if !inside {
+            self.tree.set_root(parent.to_path_buf());
+        }
+    }
+
     /// Turn derivation on or off and refresh the open file so the grid matches.
     fn set_derive_columns(&mut self, on: bool) {
         if self.derive_columns == on {
@@ -505,6 +568,7 @@ impl eframe::App for ParqApp {
             self.theme_applied = true;
         }
         self.poll_jobs();
+        self.take_drops(ctx);
         if matches!(self.screen, Screen::Loading { .. }) {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -1177,7 +1241,53 @@ impl eframe::App for ParqApp {
         if dismiss_banner {
             self.dismiss_error();
         }
+        paint_drop_target(ctx);
     }
+}
+
+enum DropChoice {
+    Root,
+    OpenData,
+    LoadSql,
+    Reject,
+}
+
+fn classify_drop(path: &std::path::Path) -> DropChoice {
+    if path.is_dir() {
+        DropChoice::Root
+    } else if FolderTree::is_sql(path) {
+        DropChoice::LoadSql
+    } else if FolderTree::is_tabular(path) {
+        DropChoice::OpenData
+    } else {
+        DropChoice::Reject
+    }
+}
+
+fn paint_drop_target(ctx: &egui::Context) {
+    let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+    if !hovering {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("drop_target"),
+    ));
+    let rect = ctx.screen_rect();
+    painter.rect_filled(rect, 0.0, theme::ACCENT.gamma_multiply(0.14));
+    painter.rect_stroke(
+        rect.shrink(10.0),
+        8.0,
+        egui::Stroke::new(2.0_f32, theme::ACCENT),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Drop a file or folder",
+        egui::FontId::proportional(22.0),
+        theme::TEXT,
+    );
 }
 
 /// Full error above the grid. Returns true when the user dismisses it.
@@ -1673,6 +1783,43 @@ mod tests {
         }
 
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn drop_opens_a_file_loads_sql_or_sets_the_root() {
+        let dir = temp_workspace();
+        assert!(matches!(classify_drop(&dir.0), DropChoice::Root));
+
+        let csv = dir.0.join("sales.csv");
+        let sql = dir.0.join("q.sql");
+        let txt = dir.0.join("notes.txt");
+        std::fs::write(&csv, "a\n1\n").unwrap();
+        std::fs::write(&sql, "SELECT 1\n").unwrap();
+        std::fs::write(&txt, "nope").unwrap();
+        assert!(matches!(classify_drop(&csv), DropChoice::OpenData));
+        assert!(matches!(classify_drop(&sql), DropChoice::LoadSql));
+        assert!(matches!(classify_drop(&txt), DropChoice::Reject));
+
+        let mut app = ParqApp::default();
+        app.tree.set_root(dir.0.clone());
+        app.accept_drop(csv.clone());
+        assert_eq!(app.tree.root.as_deref(), Some(dir.0.as_path()));
+        assert!(app.inflight.is_some(), "a dropped table opens");
+
+        app.accept_drop(sql.clone());
+        assert_eq!(app.sql, "SELECT 1\n");
+
+        let elsewhere = temp_workspace();
+        let outside = elsewhere.0.join("outside.csv");
+        std::fs::write(&outside, "a\n1\n").unwrap();
+        app.accept_drop(outside);
+        assert_eq!(app.tree.root.as_deref(), Some(elsewhere.0.as_path()));
+
+        app.accept_drop(txt);
+        match &app.screen {
+            Screen::Failed { message } => assert!(message.contains("unsupported"), "{message}"),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
     }
 
     #[test]
