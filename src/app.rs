@@ -17,6 +17,10 @@ const IDLE_HINT: &str = "Open a folder · parquet · csv · json · jsonl · sql
 const PREF_ROOT: &str = "parqview.tree_root";
 const PREF_LIMIT: &str = "parqview.preview_limit";
 const PREF_SCHEMA: &str = "parqview.show_schema";
+const PREF_HISTORY: &str = "parqview.sql_history";
+const PREF_EDITOR: &str = "parqview.editor_open";
+const HISTORY_CAP: usize = 30;
+const HISTORY_MAX_CHARS: usize = 64 * 1024;
 
 /// What the status bar is showing. Data (`result`, `schema`) stays put while loading.
 #[derive(Debug)]
@@ -47,6 +51,9 @@ pub struct ParqApp {
     /// Ethereal derived columns for the open data file.
     derived: Vec<DerivedCol>,
     sql: String,
+    /// Statements the user ran, oldest first.
+    history: Vec<String>,
+    editor_open: bool,
     screen: Screen,
     /// Job id the status bar is waiting on. Older results are ignored.
     inflight: Option<u64>,
@@ -85,6 +92,8 @@ impl Default for ParqApp {
             grid_tab: GridTab::Data,
             derived: Vec::new(),
             sql: String::new(),
+            history: Vec::new(),
+            editor_open: true,
             screen: Screen::Idle,
             inflight: None,
             runtime: Runtime::spawn(),
@@ -152,6 +161,12 @@ impl ParqApp {
                 self.tree.set_root(path);
             }
         }
+        if let Some(raw) = storage.get_string(PREF_EDITOR) {
+            self.editor_open = raw != "0";
+        }
+        if let Some(raw) = storage.get_string(PREF_HISTORY) {
+            self.history = history_from_storage(&raw);
+        }
     }
 
     fn save_prefs(&self, storage: &mut dyn eframe::Storage) {
@@ -162,6 +177,13 @@ impl ParqApp {
         );
         if let Some(root) = &self.tree.root {
             storage.set_string(PREF_ROOT, root.to_string_lossy().into_owned());
+        }
+        storage.set_string(
+            PREF_EDITOR,
+            if self.editor_open { "1" } else { "0" }.to_string(),
+        );
+        if let Ok(raw) = serde_json::to_string(&self.history) {
+            storage.set_string(PREF_HISTORY, raw);
         }
     }
 
@@ -238,8 +260,27 @@ impl ParqApp {
     }
 
     fn run_sql(&mut self) {
+        let sql = self.sql.clone();
+        self.remember_sql(&sql);
         self.sort.clear();
         self.execute_sql(false);
+    }
+
+    /// Keep a statement the user ran. Sorting and file preview do not count.
+    fn remember_sql(&mut self, sql: &str) {
+        let sql = sql.trim();
+        if sql.is_empty() || sql.len() > HISTORY_MAX_CHARS {
+            return;
+        }
+        if self.history.last().is_some_and(|prev| prev == sql) {
+            return;
+        }
+        self.history.retain(|prev| prev != sql);
+        self.history.push(sql.to_string());
+        if self.history.len() > HISTORY_CAP {
+            let extra = self.history.len() - HISTORY_CAP;
+            self.history.drain(0..extra);
+        }
     }
 
     /// Re-run `sql` against the whole relation. `keep_file_total` is for a sorted file preview.
@@ -505,63 +546,96 @@ impl eframe::App for ParqApp {
             });
 
         // ── SQL editor ───────────────────────────────────────────────────
-        egui::TopBottomPanel::bottom("sql_panel")
-            .resizable(true)
-            .default_height(180.0)
-            .min_height(100.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    theme::section_label(ui, "SQL");
-                    ui.add_space(8.0);
-                    let run = ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("▶  Run").color(theme::BG).strong(),
-                            )
+        let sql_panel = egui::TopBottomPanel::bottom("sql_panel").frame(
+            egui::Frame::new()
+                .fill(theme::BG)
+                .inner_margin(egui::Margin::same(10)),
+        );
+        let sql_panel = if self.editor_open {
+            sql_panel
+                .resizable(true)
+                .default_height(180.0)
+                .min_height(100.0)
+        } else {
+            sql_panel.exact_height(56.0)
+        };
+        let mut restore_sql = None;
+        sql_panel.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let toggle = if self.editor_open {
+                    "▾ SQL"
+                } else {
+                    "▸ SQL"
+                };
+                if ui
+                    .selectable_label(false, toggle)
+                    .on_hover_text(if self.editor_open {
+                        "Hide the editor"
+                    } else {
+                        "Show the editor"
+                    })
+                    .clicked()
+                {
+                    self.editor_open = !self.editor_open;
+                }
+                ui.add_space(8.0);
+                let run = ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("▶  Run").color(theme::BG).strong())
                             .fill(theme::ACCENT)
                             .corner_radius(6),
-                        )
-                        .on_hover_text("Ctrl+Enter");
-                    if run.clicked()
-                        || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
-                    {
-                        self.run_sql();
-                    }
-                    if ui
-                        .button("Describe table")
-                        .on_hover_text(
-                            "Grain detection + column profiles (coverage, uniqueness, quantiles)",
-                        )
-                        .clicked()
-                    {
-                        self.run_describe();
-                    }
-                    if ui
-                        .button("SELECT * LIMIT …")
-                        .on_hover_text("Reset SQL for current data file (includes derived cols)")
-                        .clicked()
-                    {
-                        if let Some(p) = &self.open_path {
-                            if FolderTree::is_tabular(p) {
-                                self.sql = derive::select_star_from(
-                                    "data",
-                                    &self.derived,
-                                    self.preview_limit,
-                                );
-                            }
+                    )
+                    .on_hover_text("Ctrl+Enter");
+                if run.clicked()
+                    || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
+                {
+                    self.run_sql();
+                }
+                if ui
+                    .button("Describe table")
+                    .on_hover_text(
+                        "Grain detection + column profiles (coverage, uniqueness, quantiles)",
+                    )
+                    .clicked()
+                {
+                    self.run_describe();
+                }
+                if ui
+                    .button("SELECT * LIMIT …")
+                    .on_hover_text("Reset SQL for current data file (includes derived cols)")
+                    .clicked()
+                {
+                    if let Some(p) = &self.open_path {
+                        if FolderTree::is_tabular(p) {
+                            self.sql =
+                                derive::select_star_from("data", &self.derived, self.preview_limit);
                         }
                     }
-                    if ui.button("Clear").clicked() {
-                        self.sql.clear();
-                    }
-                });
+                }
+                if ui.button("Clear").clicked() {
+                    self.sql.clear();
+                }
+                if !self.history.is_empty() {
+                    let combo = egui::ComboBox::from_id_salt("sql_history")
+                        .selected_text("History")
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            for (i, sql) in self.history.iter().enumerate().rev() {
+                                if ui
+                                    .selectable_label(self.sql.trim() == sql, preview_line(sql))
+                                    .clicked()
+                                {
+                                    restore_sql = Some(i);
+                                }
+                            }
+                        });
+                    combo
+                        .response
+                        .on_hover_text("Restore a previous statement into the editor");
+                }
+            });
+            if self.editor_open {
                 ui.add_space(4.0);
-
                 egui::ScrollArea::vertical()
                     .id_salt("sql_editor_scroll")
                     .auto_shrink([false, false])
@@ -576,7 +650,13 @@ impl eframe::App for ParqApp {
                                 .hint_text("SELECT * FROM 'file.parquet' LIMIT 100"),
                         );
                     });
-            });
+            }
+        });
+        if let Some(i) = restore_sql {
+            if let Some(sql) = self.history.get(i) {
+                self.sql = sql.clone();
+            }
+        }
 
         // ── Left: folder tree ────────────────────────────────────────────
         egui::SidePanel::left("tree_panel")
@@ -1380,6 +1460,19 @@ fn preview_line(cell: &str) -> String {
     }
 }
 
+fn history_from_storage(raw: &str) -> Vec<String> {
+    let Ok(items) = serde_json::from_str::<Vec<String>>(raw) else {
+        return Vec::new();
+    };
+    let items: Vec<String> = items
+        .into_iter()
+        .map(|sql| sql.trim().to_string())
+        .filter(|sql| !sql.is_empty() && sql.len() <= HISTORY_MAX_CHARS)
+        .collect();
+    let start = items.len().saturating_sub(HISTORY_CAP);
+    items[start..].to_vec()
+}
+
 /// What to show before the first click. A folder argument only sets the tree root.
 struct Startup {
     root: Option<PathBuf>,
@@ -1526,6 +1619,48 @@ mod tests {
         }
 
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn history_keeps_recent_statements_and_restores_them() {
+        let mut app = ParqApp::default();
+        app.remember_sql("   ");
+        app.remember_sql(&"x".repeat(HISTORY_MAX_CHARS + 1));
+        assert!(app.history.is_empty());
+
+        app.remember_sql("SELECT 1");
+        app.remember_sql("SELECT 1");
+        app.remember_sql("  SELECT 2  ");
+        app.remember_sql("SELECT 1");
+        assert_eq!(
+            app.history,
+            vec!["SELECT 2".to_string(), "SELECT 1".to_string()]
+        );
+
+        for n in 0..HISTORY_CAP + 5 {
+            app.remember_sql(&format!("SELECT {n} AS n"));
+        }
+        assert_eq!(app.history.len(), HISTORY_CAP);
+        let newest = format!("SELECT {} AS n", HISTORY_CAP + 4);
+        assert_eq!(
+            app.history.last().map(String::as_str),
+            Some(newest.as_str())
+        );
+
+        app.editor_open = false;
+        let mut store = MemStore(std::collections::HashMap::new());
+        app.save_prefs(&mut store);
+        let mut restored = ParqApp::default();
+        restored.load_prefs(&store);
+        assert!(!restored.editor_open);
+        assert_eq!(restored.history, app.history);
+
+        let mut bad = MemStore(std::collections::HashMap::new());
+        bad.set_string(PREF_HISTORY, "not-json".into());
+        let mut ignored = ParqApp::default();
+        ignored.load_prefs(&bad);
+        assert!(ignored.history.is_empty());
+        assert!(ignored.editor_open);
     }
 
     #[test]
