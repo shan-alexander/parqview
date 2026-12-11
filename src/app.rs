@@ -42,8 +42,9 @@ pub struct ParqApp {
     show_file_total: bool,
     /// Applied when the in-flight query finishes. Header sort keeps the preview total.
     keep_file_total: bool,
-    /// Header sort currently applied to `sql`. Cleared when the user runs their own SQL.
-    sort: Option<ColumnSort>,
+    /// Header sort currently applied to `sql`. At most a primary and a secondary key.
+    /// Cleared when the user runs their own SQL.
+    sort: Vec<SortKey>,
     /// Long or JSON cell opened from the grid.
     inspector: Option<Inspector>,
     show_schema: bool,
@@ -69,7 +70,7 @@ impl Default for ParqApp {
             preview_limit: 100,
             show_file_total: false,
             keep_file_total: false,
-            sort: None,
+            sort: Vec::new(),
             inspector: None,
             show_schema: true,
             theme_applied: false,
@@ -159,7 +160,7 @@ impl ParqApp {
                 self.result = result;
                 self.show_file_total = true;
                 self.keep_file_total = true;
-                self.sort = None;
+                self.sort.clear();
                 self.inspector = None;
                 if let Some(message) = error {
                     self.screen = Screen::Failed { message };
@@ -171,7 +172,7 @@ impl ParqApp {
     }
 
     fn run_sql(&mut self) {
-        self.sort = None;
+        self.sort.clear();
         self.execute_sql(false);
     }
 
@@ -186,13 +187,9 @@ impl ParqApp {
         self.start_job(JobKind::Sql { sql });
     }
 
-    fn sort_by_header(&mut self, column: String) {
-        let descending = match &self.sort {
-            Some(sort) if sort.column == column => !sort.descending,
-            _ => false,
-        };
-        self.sql = sql_ordered(&self.sql, &column, descending, self.preview_limit);
-        self.sort = Some(ColumnSort { column, descending });
+    fn sort_by_header(&mut self, column: String, shift: bool) {
+        self.sort = next_sort(&self.sort, &column, shift);
+        self.sql = sql_ordered(&self.sql, &self.sort, self.preview_limit);
         self.execute_sql(self.show_file_total);
     }
 
@@ -227,7 +224,7 @@ impl ParqApp {
         let status = format!("✓ {summary}  ·  {} ms", r.elapsed_ms);
         self.result = Some(r);
         self.show_file_total = false;
-        self.sort = None;
+        self.sort.clear();
         self.inspector = None;
         self.screen = Screen::Ready { status };
     }
@@ -726,19 +723,7 @@ impl eframe::App for ParqApp {
                                 });
                                 for c in cols {
                                     header.col(|ui| {
-                                        let arrow = self
-                                            .sort
-                                            .as_ref()
-                                            .filter(|sort| sort.column == *c)
-                                            .map(|sort| {
-                                                if sort.descending {
-                                                    " ▼"
-                                                } else {
-                                                    " ▲"
-                                                }
-                                            })
-                                            .unwrap_or("");
-                                        let label = format!("{c}{arrow}");
+                                        let label = format!("{c}{}", sort_mark(&self.sort, c));
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -749,12 +734,11 @@ impl eframe::App for ParqApp {
                                                 )
                                                 .frame(false),
                                             )
-                                            .on_hover_text(
-                                                "Sort the whole result, then apply the row limit",
-                                            )
+                                            .on_hover_text(sort_hover(&self.sort, c))
                                             .clicked()
                                         {
-                                            sort_col = Some(c.clone());
+                                            let shift = ui.input(|i| i.modifiers.shift);
+                                            sort_col = Some((c.clone(), shift));
                                         }
                                     });
                                 }
@@ -876,15 +860,83 @@ impl eframe::App for ParqApp {
             ctx.copy_text(text);
             self.note_ready(note);
         }
-        if let Some(column) = sort_col {
-            self.sort_by_header(column);
+        if let Some((column, shift)) = sort_col {
+            self.sort_by_header(column, shift);
         }
     }
 }
 
-struct ColumnSort {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SortKey {
     column: String,
     descending: bool,
+}
+
+/// Header click. `shift` adds or edits a secondary key.
+///
+/// Shift before any sort is just the first sort. A plain click sorts by that
+/// column alone. Shift-click on the secondary key goes ascending, descending,
+/// then off, and leaves the primary key as it was.
+fn next_sort(keys: &[SortKey], column: &str, shift: bool) -> Vec<SortKey> {
+    let key = |descending| SortKey {
+        column: column.to_string(),
+        descending,
+    };
+    if !shift || keys.is_empty() {
+        let descending = match keys {
+            [only] if only.column == column => !only.descending,
+            [primary, _] if primary.column == column => !primary.descending,
+            _ => false,
+        };
+        return vec![key(descending)];
+    }
+    if let Some(index) = keys.iter().position(|k| k.column == column) {
+        let mut next = keys.to_vec();
+        if index == 0 {
+            next[0].descending = !next[0].descending;
+            return next;
+        }
+        if next[index].descending {
+            next.remove(index);
+        } else {
+            next[index].descending = true;
+        }
+        return next;
+    }
+    let mut next = keys.to_vec();
+    if next.len() == 1 {
+        next.push(key(false));
+    } else {
+        next[1] = key(false);
+    }
+    next
+}
+
+fn sort_mark(keys: &[SortKey], column: &str) -> String {
+    let Some(index) = keys.iter().position(|k| k.column == column) else {
+        return String::new();
+    };
+    let arrow = if keys[index].descending { "▼" } else { "▲" };
+    if keys.len() == 1 {
+        format!(" {arrow}")
+    } else {
+        format!(" {arrow}{}", index + 1)
+    }
+}
+
+fn sort_hover(keys: &[SortKey], column: &str) -> &'static str {
+    match (keys.len(), keys.iter().position(|k| k.column == column)) {
+        (0, _) => "Click to sort",
+        (1, Some(_)) => "Click reverses the sort",
+        (1, None) => "Click sorts by this column only · Shift-click adds it as a secondary sort",
+        (_, Some(0)) => {
+            "Click sorts by this column only · Shift-click reverses it and keeps the secondary sort"
+        }
+        (_, Some(_)) => {
+            "Click sorts by this column only · Shift-click reverses this secondary sort, then removes it"
+        }
+        _ => "Click sorts by this column only · Shift-click replaces the secondary sort",
+    }
 }
 
 #[derive(Clone)]
@@ -908,16 +960,20 @@ fn cell_needs_drawer(cell: &Cell) -> bool {
 
 /// ORDER BY the full statement, then LIMIT. A trailing LIMIT is removed first
 /// so the sort is not applied to an already truncated page.
-fn sql_ordered(sql: &str, column: &str, descending: bool, limit: u64) -> String {
+fn sql_ordered(sql: &str, keys: &[SortKey], limit: u64) -> String {
     let body = sort_body(sql);
-    if body.is_empty() {
-        return String::new();
+    if body.is_empty() || keys.is_empty() {
+        return body.to_string();
     }
-    let dir = if descending { "DESC" } else { "ASC" };
-    format!(
-        "SELECT * FROM ({body}) AS pv_sort ORDER BY {} {dir} LIMIT {limit}",
-        quote_ident(column)
-    )
+    let order = keys
+        .iter()
+        .map(|key| {
+            let dir = if key.descending { "DESC" } else { "ASC" };
+            format!("{} {dir}", quote_ident(&key.column))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("SELECT * FROM ({body}) AS pv_sort ORDER BY {order} LIMIT {limit}")
 }
 
 /// Statement with a trailing page limit removed, and with one of our own
@@ -1307,10 +1363,17 @@ mod tests {
         assert_eq!(cell_copy_text(&Cell::Text("{\"a\":1}".into())), "{\"a\":1}");
     }
 
+    fn key(column: &str, descending: bool) -> SortKey {
+        SortKey {
+            column: column.to_string(),
+            descending,
+        }
+    }
+
     #[test]
     fn header_sort_orders_the_full_query_before_limit() {
         let page = "SELECT * FROM data LIMIT 100";
-        let sorted = sql_ordered(page, "revenue", false, 100);
+        let sorted = sql_ordered(page, &[key("revenue", false)], 100);
         assert!(
             !sorted.contains("LIMIT 100) AS"),
             "the page limit must not stay inside the sort: {sorted}"
@@ -1321,7 +1384,7 @@ mod tests {
         );
         assert!(sorted.contains("SELECT * FROM data"), "{sorted}");
 
-        let again = sql_ordered(&sorted, "revenue", true, 100);
+        let again = sql_ordered(&sorted, &[key("revenue", true)], 100);
         assert!(
             again.matches("ORDER BY").count() == 1,
             "toggle should not nest another sort: {again}"
@@ -1331,27 +1394,102 @@ mod tests {
             "{again}"
         );
 
+        let both = sql_ordered(&again, &[key("revenue", true), key("region", false)], 100);
+        assert_eq!(both.matches("ORDER BY").count(), 1, "{both}");
+        assert!(
+            both.contains("ORDER BY \"revenue\" DESC, \"region\" ASC LIMIT 100"),
+            "{both}"
+        );
+
         let filtered = "SELECT * FROM data WHERE id > 1 LIMIT 50 OFFSET 2";
-        let kept = sql_ordered(filtered, "id", false, 25);
+        let kept = sql_ordered(filtered, &[key("id", false)], 25);
         assert!(kept.contains("WHERE id > 1"), "{kept}");
         assert!(!kept.contains("OFFSET"), "{kept}");
         assert!(kept.contains("LIMIT 25"), "{kept}");
 
         let inner = "SELECT * FROM (SELECT * FROM data LIMIT 5) t";
-        let wrapped = sql_ordered(inner, "id", false, 10);
+        let wrapped = sql_ordered(inner, &[key("id", false)], 10);
         assert!(
             wrapped.contains("LIMIT 5"),
             "an inner limit is not the page size: {wrapped}"
         );
         assert!(wrapped.contains("LIMIT 10"), "{wrapped}");
 
-        let named = sql_ordered("SELECT * FROM data", "a\"b", false, 3);
+        let named = sql_ordered("SELECT * FROM data", &[key("a\"b", false)], 3);
         assert!(named.contains("ORDER BY \"a\"\"b\" ASC"), "{named}");
 
+        assert!(
+            sql_ordered("SELECT limit FROM data", &[key("limit", false)], 4)
+                .contains("SELECT limit FROM data")
+        );
+    }
+
+    #[test]
+    fn shift_click_adds_a_secondary_sort_and_can_remove_it() {
+        let revenue = key("revenue", false);
         assert_eq!(
-            sql_ordered("SELECT limit FROM data", "limit", false, 4)
-                .contains("SELECT limit FROM data"),
-            true
+            next_sort(&[], "revenue", true),
+            vec![revenue.clone()],
+            "shift before the first sort is just the first sort"
+        );
+
+        let desc = next_sort(&[revenue.clone()], "revenue", true);
+        assert_eq!(desc, vec![key("revenue", true)]);
+        assert_eq!(sort_mark(&desc, "revenue"), " ▼");
+        assert_eq!(sort_hover(&[], "revenue"), "Click to sort");
+        assert_eq!(sort_hover(&desc, "revenue"), "Click reverses the sort");
+        assert_eq!(
+            sort_hover(&desc, "region"),
+            "Click sorts by this column only · Shift-click adds it as a secondary sort"
+        );
+
+        let both = next_sort(&desc, "region", true);
+        assert_eq!(both, vec![key("revenue", true), key("region", false)]);
+        assert_eq!(sort_mark(&both, "revenue"), " ▼1");
+        assert_eq!(sort_mark(&both, "region"), " ▲2");
+        assert_eq!(
+            sort_hover(&both, "revenue"),
+            "Click sorts by this column only · Shift-click reverses it and keeps the secondary sort"
+        );
+        assert_eq!(
+            sort_hover(&both, "region"),
+            "Click sorts by this column only · Shift-click reverses this secondary sort, then removes it"
+        );
+        assert_eq!(
+            sort_hover(&both, "name"),
+            "Click sorts by this column only · Shift-click replaces the secondary sort"
+        );
+
+        let flipped = next_sort(&both, "region", true);
+        assert_eq!(flipped, vec![key("revenue", true), key("region", true)]);
+        let primary_only = next_sort(&flipped, "region", true);
+        assert_eq!(
+            primary_only,
+            vec![key("revenue", true)],
+            "the third shift-click drops the secondary key and keeps the primary direction"
+        );
+
+        let replaced = next_sort(&both, "name", true);
+        assert_eq!(replaced, vec![key("revenue", true), key("name", false)]);
+
+        let toggled_primary = next_sort(&both, "revenue", true);
+        assert_eq!(
+            toggled_primary,
+            vec![key("revenue", false), key("region", false)]
+        );
+
+        assert_eq!(
+            next_sort(&both, "revenue", false),
+            vec![key("revenue", false)],
+            "a plain click sorts by that column alone"
+        );
+        assert_eq!(
+            next_sort(&both, "region", false),
+            vec![key("region", false)]
+        );
+        assert_eq!(
+            next_sort(&[key("revenue", false)], "name", false),
+            vec![key("name", false)]
         );
     }
 
