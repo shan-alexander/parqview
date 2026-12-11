@@ -652,7 +652,8 @@ impl eframe::App for ParqApp {
                 let rows = &result.rows;
                 let avail_h = ui.available_height().max(120.0);
                 let col_w = 140.0_f32;
-                let table_w = (cols.len() as f32) * col_w;
+                let index_w = 52.0_f32;
+                let table_w = index_w + (cols.len() as f32) * col_w;
 
                 // Independent horizontal scroll for wide results.
                 egui::ScrollArea::horizontal()
@@ -664,6 +665,7 @@ impl eframe::App for ParqApp {
                             .striped(true)
                             .resizable(true)
                             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                            .column(Column::exact(index_w).resizable(false))
                             .columns(
                                 Column::initial(col_w)
                                     .at_least(80.0)
@@ -675,6 +677,14 @@ impl eframe::App for ParqApp {
                             .min_scrolled_height(avail_h - 8.0)
                             .max_scroll_height(avail_h - 8.0)
                             .header(22.0, |mut header| {
+                                header.col(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("#")
+                                            .small()
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .on_hover_text("Row in this result");
+                                });
                                 for c in cols {
                                     header.col(|ui| {
                                         ui.label(
@@ -689,6 +699,19 @@ impl eframe::App for ParqApp {
                             .body(|body| {
                                 body.rows(text_height, rows.len(), |mut row| {
                                     let r = row.index();
+                                    row.col(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new((r + 1).to_string())
+                                                        .small()
+                                                        .monospace()
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                            },
+                                        );
+                                    });
                                     for (col_i, cell) in rows[r].iter().enumerate() {
                                         row.col(|ui| {
                                             let (display, color) = cell_face(cell);
