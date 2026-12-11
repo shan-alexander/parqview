@@ -421,15 +421,11 @@ impl eframe::App for ParqApp {
                     {
                         if let Some(p) = &self.open_path {
                             if FolderTree::is_tabular(p) {
-                                self.sql = if self.derived.is_empty() {
-                                    duck::default_sql_for(p)
-                                } else {
-                                    derive::select_star_with_derived(
-                                        p,
-                                        &self.derived,
-                                        self.preview_limit,
-                                    )
-                                };
+                                self.sql = derive::select_star_from(
+                                    "data",
+                                    &self.derived,
+                                    self.preview_limit,
+                                );
                             }
                         }
                     }

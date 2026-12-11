@@ -192,11 +192,15 @@ pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
         };
     }
 
-    let derived = describe::detect_derived_for(&path).unwrap_or_default();
-    let sql = derive::select_star_with_derived(&path, &derived, preview_limit);
-
     let mut error = None;
-    let total_rows = match duck::count_file(&path) {
+    if let Err(e) = duck::register_data(&describe::relation_sql(&path)) {
+        error = Some(format!("open: {e:#}"));
+    }
+    let columns = derive::list_columns("data").unwrap_or_default();
+    let derived = derive::detect_derived_from("data", &columns).unwrap_or_default();
+    let sql = derive::select_star_from("data", &derived, preview_limit);
+
+    let total_rows = match duck::count_relation("data") {
         Ok(n) => Some(n),
         Err(e) => {
             error = Some(format!("count: {e:#}"));
@@ -204,15 +208,11 @@ pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
         }
     };
 
-    let schema_res = if derived.is_empty() {
-        duck::describe_file(&path)
-    } else {
-        let schema_sql = format!(
-            "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {})",
-            derive::enhanced_relation(&path, &derived)
-        );
-        duck::query_json(&schema_sql)
-    };
+    let schema_sql = format!(
+        "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {})",
+        derive::enhanced_from("data", &derived)
+    );
+    let schema_res = duck::query_json(&schema_sql);
     let schema = match schema_res {
         Ok(s) => Some(s),
         Err(e) => {
@@ -221,11 +221,7 @@ pub fn open_file(path: PathBuf, preview_limit: u64) -> OpenOutcome {
         }
     };
 
-    let query_res = if derived.is_empty() {
-        duck::preview_file(&path, preview_limit)
-    } else {
-        duck::query_json(&sql)
-    };
+    let query_res = duck::query_json(&sql);
     let (result, status) = match query_res {
         Ok(r) => {
             let kind = if FolderTree::is_jsonl(&path) {

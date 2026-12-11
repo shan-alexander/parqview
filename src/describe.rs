@@ -20,10 +20,12 @@ struct ColMeta {
 /// One DESCRIBE, one derived-column sample, one aggregate over every column,
 /// and one grain check. The aggregate replaces a per-column `UNION ALL`.
 pub fn describe_table(path: &Path) -> Result<(QueryResult, String)> {
-    let base = relation_sql(path);
-    let described = derive::list_columns(&base)?;
-    let derived = derive::detect_derived_from(&base, &described).unwrap_or_default();
-    let source = derive::enhanced_relation(path, &derived);
+    let relation = relation_sql(path);
+    duck::register_data(&relation)?;
+    let base = "data";
+    let described = derive::list_columns(base)?;
+    let derived = derive::detect_derived_from(base, &described).unwrap_or_default();
+    let source = derive::enhanced_from(base, &derived);
     let cols = column_metas_from(&described, &derived);
     if cols.is_empty() {
         bail!("no columns found");
@@ -93,11 +95,6 @@ pub fn describe_table(path: &Path) -> Result<(QueryResult, String)> {
         derived.len()
     );
     Ok((profile, summary))
-}
-
-/// Detect derived columns for a path (shared with preview).
-pub fn detect_derived_for(path: &Path) -> Result<Vec<DerivedCol>> {
-    derive::detect_derived(path)
 }
 
 struct GrainStats {

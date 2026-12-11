@@ -153,11 +153,10 @@ pub fn detect_derived_from(base: &str, columns: &[(String, String)]) -> Result<V
     Ok(out)
 }
 
-/// Wrap base relation with ethereal derived columns: `(SELECT *, expr AS name, ... FROM base) t`
-pub fn enhanced_relation(path: &Path, derived: &[DerivedCol]) -> String {
-    let base = relation_sql(path);
+/// Wrap `base` with ethereal derived columns: `(SELECT *, expr AS name, ... FROM base)`.
+pub fn enhanced_from(base: &str, derived: &[DerivedCol]) -> String {
     if derived.is_empty() {
-        return base;
+        return base.to_string();
     }
     let mut selects = vec!["*".to_string()];
     for d in derived {
@@ -349,7 +348,11 @@ fn sanitize_ident(name: &str) -> String {
 
 /// Public helper for tests / preview SELECT list.
 pub fn select_star_with_derived(path: &Path, derived: &[DerivedCol], limit: u64) -> String {
-    let rel = enhanced_relation(path, derived);
+    select_star_from(&relation_sql(path), derived, limit)
+}
+
+pub fn select_star_from(base: &str, derived: &[DerivedCol], limit: u64) -> String {
+    let rel = enhanced_from(base, derived);
     format!("SELECT * FROM {rel} LIMIT {limit}")
 }
 

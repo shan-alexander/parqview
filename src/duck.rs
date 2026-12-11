@@ -16,8 +16,6 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use crate::describe::relation_sql;
-
 /// One grid value. Null stays distinct from an empty string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
@@ -195,11 +193,46 @@ fn query_json_once(sql: &str) -> Result<QueryResult> {
         if guard.as_ref().is_some_and(|session| !session.is_alive()) {
             *guard = None;
         }
-        if guard.is_none() {
+        let fresh = guard.is_none();
+        if fresh {
             *guard = Some(DuckSession::spawn()?);
         }
-        guard.as_mut().expect("duckdb session").query_json(sql)
+        let session = guard.as_mut().expect("duckdb session");
+        if fresh {
+            replay_data_view(session)?;
+        }
+        session.query_json(sql)
     })
+}
+
+thread_local! {
+    static DATA_RELATION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Point the `data` view at `relation` (`read_parquet(...)`, a subquery, …).
+///
+/// The view lives in this thread's DuckDB process. A new process restores it.
+pub fn register_data(relation: &str) -> Result<()> {
+    let sql = format!("CREATE OR REPLACE VIEW data AS SELECT * FROM {relation}");
+    query_json(&sql)?;
+    DATA_RELATION.with(|slot| *slot.borrow_mut() = Some(relation.to_string()));
+    Ok(())
+}
+
+fn replay_data_view(session: &mut DuckSession) -> Result<()> {
+    let Some(relation) = DATA_RELATION.with(|slot| slot.borrow().clone()) else {
+        return Ok(());
+    };
+    let sql = format!("CREATE OR REPLACE VIEW data AS SELECT * FROM {relation}");
+    match session.exec(&sql) {
+        Ok(_) => Ok(()),
+        Err(e) if is_superseded(&e) || is_session_died(&e) => Err(e),
+        Err(_) => {
+            // The file may be gone. Drop the view so later statements still run.
+            DATA_RELATION.with(|slot| *slot.borrow_mut() = None);
+            Ok(())
+        }
+    }
 }
 
 fn drop_session() {
@@ -290,21 +323,8 @@ pub(crate) fn pretty_json_text(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Borrowed(s)
 }
 
-pub fn preview_file(path: &Path, limit: u64) -> Result<QueryResult> {
-    let rel = relation_sql(path);
-    let sql = format!("SELECT * FROM {rel} LIMIT {limit}");
-    query_json(&sql)
-}
-
-pub fn describe_file(path: &Path) -> Result<QueryResult> {
-    let rel = relation_sql(path);
-    let sql = format!("SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {rel})");
-    query_json(&sql)
-}
-
-pub fn count_file(path: &Path) -> Result<u64> {
-    let rel = relation_sql(path);
-    let sql = format!("SELECT count(*)::BIGINT AS n FROM {rel}");
+pub fn count_relation(relation: &str) -> Result<u64> {
+    let sql = format!("SELECT count(*)::BIGINT AS n FROM {relation}");
     let r = query_json(&sql)?;
     let n = r
         .rows
@@ -320,10 +340,6 @@ pub fn count_file(path: &Path) -> Result<u64> {
 pub fn path_sql(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\'', "''");
     format!("'{s}'")
-}
-
-pub fn default_sql_for(path: &Path) -> String {
-    format!("SELECT * FROM {} LIMIT 100", relation_sql(path))
 }
 
 impl QueryResult {
@@ -1088,6 +1104,21 @@ mod tests {
         let r = query_json("SELECT 1 AS a; SELECT 2 AS b").expect("last statement");
         assert_eq!(r.columns, ["b"]);
         assert_eq!(r.get(&r.rows[0], "b"), Some("2"));
+    }
+
+    #[test]
+    fn data_view_is_restored_after_restart() {
+        if Command::new(duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        register_data("(SELECT 9 AS n)").expect("register");
+        drop_session();
+        let r = query_json("SELECT n FROM data").expect("restored view");
+        assert_eq!(r.get(&r.rows[0], "n"), Some("9"));
     }
 
     #[test]
