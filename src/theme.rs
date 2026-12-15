@@ -13,6 +13,8 @@ pub const TEXT: Color32 = Color32::from_rgb(230, 234, 242);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(140, 150, 168);
 pub const OK: Color32 = Color32::from_rgb(110, 200, 140);
 pub const ERR: Color32 = Color32::from_rgb(255, 120, 120);
+/// Cool spark on the Run bolt and the status flash.
+pub const BOLT: Color32 = Color32::from_rgb(186, 224, 255);
 pub const SQL_STRING: Color32 = Color32::from_rgb(232, 184, 122);
 pub const SQL_NUMBER: Color32 = Color32::from_rgb(196, 168, 255);
 

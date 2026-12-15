@@ -12,6 +12,8 @@ The window is egui. DuckDB stays a separate `duckdb` process. There is no bundle
 
 **Write SQL.** The editor colors keywords, strings, numbers, and comments. Run with the button or Ctrl+Enter (Cmd+Enter on macOS). Recent statements stay in History. The editor can fold down to its toolbar. `.sql` files load into the editor. `NaN` and `Infinity` from DuckDB show up as numbers.
 
+**Motion.** Run draws a short bolt, Data and Profile fade, and the schema panel, editor, inspector, and errors slide. A clicked schema name flashes once in the editor. Uncheck **motion** for a still window. That choice is remembered.
+
 **Stay put.** The last folder, row limit, schema panel, derive checkbox, and SQL history are remembered. Currency and numeric-string columns stay off until you check **derive**. Paths are sent to DuckDB with forward slashes.
 
 ## Requirements

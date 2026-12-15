@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
+use crate::motion;
 use crate::theme;
 
 const SUPPORTED_EXT: &[&str] = &["parquet", "csv", "tsv", "json", "jsonl", "ndjson", "sql"];
@@ -174,7 +175,8 @@ impl FolderTree {
     }
 
     /// Draw tree; returns open/load actions.
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<TreeAction> {
+    /// `motion` eases the selected file's highlight. Off snaps it.
+    pub fn ui(&mut self, ui: &mut egui::Ui, motion: bool) -> Option<TreeAction> {
         let mut action = None;
         let root = match &self.root {
             Some(r) => r.clone(),
@@ -330,7 +332,7 @@ impl FolderTree {
                     );
                 }
                 for row in self.rows_in(&root, range) {
-                    if let Some(a) = self.draw_row(ui, &row) {
+                    if let Some(a) = self.draw_row(ui, &row, motion) {
                         action = Some(a);
                     }
                 }
@@ -770,17 +772,31 @@ impl FolderTree {
         None
     }
 
-    fn draw_row(&mut self, ui: &mut egui::Ui, row: &TreeRow) -> Option<TreeAction> {
+    fn draw_row(&mut self, ui: &mut egui::Ui, row: &TreeRow, motion: bool) -> Option<TreeAction> {
         let mut action = None;
         let indent = (row.depth as f32) * 14.0;
         if row.is_dir {
             let is_open = self.expanded.contains(&row.path);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_space(indent);
-                let icon = if is_open { "▾" } else { "▸" };
-                let label = format!("{icon} 📁 {}", row.name);
-                let resp =
-                    ui.selectable_label(false, egui::RichText::new(label).color(theme::TEXT));
+                let mark_h = ui.spacing().interact_size.y;
+                let (mark_rect, mark_resp) =
+                    ui.allocate_exact_size(egui::vec2(16.0, mark_h), egui::Sense::click());
+                let name = ui.selectable_label(
+                    false,
+                    egui::RichText::new(format!("📁 {}", row.name)).color(theme::TEXT),
+                );
+                let resp = mark_resp.union(name);
+                motion::paint_tree_disclosure(
+                    ui,
+                    mark_rect,
+                    motion,
+                    egui::Id::new("tree_disclosure").with(&row.path),
+                    is_open,
+                    resp.hovered(),
+                    resp.is_pointer_button_down_on(),
+                );
                 if resp.clicked() {
                     if is_open {
                         self.expanded.remove(&row.path);
@@ -809,17 +825,22 @@ impl FolderTree {
             let selected = self.selected.as_ref() == Some(&row.path);
             let is_sql = Self::is_sql(&row.path);
             let icon = file_icon(&row.path);
+            let t = motion::fade(
+                ui.ctx(),
+                motion,
+                egui::Id::new("tree_row_sel").with(&row.path),
+                selected,
+            );
+            let resting = if is_sql {
+                theme::TEXT_MUTED
+            } else {
+                theme::TEXT
+            };
             ui.horizontal(|ui| {
                 ui.add_space(indent + 4.0);
-                let color = if selected {
-                    theme::ACCENT
-                } else if is_sql {
-                    theme::TEXT_MUTED
-                } else {
-                    theme::TEXT
-                };
-                let text = egui::RichText::new(format!("{icon} {}", row.name)).color(color);
-                let resp = ui.selectable_label(selected, text);
+                let color = motion::mix(resting, theme::ACCENT, t);
+                let fill = theme::BG_SELECTED.gamma_multiply(t);
+                let resp = file_label(ui, format!("{icon} {}", row.name), color, fill);
                 let activate = resp.clicked() || resp.double_clicked();
 
                 if is_sql {
@@ -876,6 +897,32 @@ struct TreeRow {
     name: String,
     path: PathBuf,
     is_dir: bool,
+}
+
+/// File row with our own highlight, so egui's selection fill does not snap.
+fn file_label(
+    ui: &mut egui::Ui,
+    label: String,
+    color: egui::Color32,
+    fill: egui::Color32,
+) -> egui::Response {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.fonts(|fonts| fonts.layout_no_wrap(label, font, color));
+    let text_size = galley.rect.size();
+    let height = text_size.y.max(ui.spacing().interact_size.y);
+    let (rect, mut resp) =
+        ui.allocate_exact_size(egui::vec2(text_size.x, height), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, egui::Color32::from_rgb(48, 58, 78));
+    }
+    if fill.a() > 0 {
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let pos = egui::pos2(rect.left(), rect.center().y - text_size.y * 0.5);
+    ui.painter().galley(pos, galley, color);
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp
 }
 
 /// Left-click, Enter, and the context menu all use this.

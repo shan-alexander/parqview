@@ -23,7 +23,21 @@ pub struct SqlPaint {
     job: egui::text::LayoutJob,
 }
 
-pub fn galley(paint: &mut SqlPaint, ui: &egui::Ui, text: &str, wrap: f32) -> Arc<egui::Galley> {
+/// A brief background on a byte range. Applied to a clone, never the cache.
+#[derive(Clone, Copy, Debug)]
+pub struct NameGlow {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub alpha: f32,
+}
+
+pub fn galley(
+    paint: &mut SqlPaint,
+    ui: &egui::Ui,
+    text: &str,
+    wrap: f32,
+    glow: Option<NameGlow>,
+) -> Arc<egui::Galley> {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     if paint.text != text || (paint.font_size - font.size).abs() > 0.1 {
         paint.text.clear();
@@ -33,7 +47,47 @@ pub fn galley(paint: &mut SqlPaint, ui: &egui::Ui, text: &str, wrap: f32) -> Arc
     }
     let mut job = paint.job.clone();
     job.wrap.max_width = wrap;
+    if let Some(glow) = glow {
+        paint_glow(&mut job, glow);
+    }
     ui.fonts(|fonts| fonts.layout_job(job))
+}
+
+fn paint_glow(job: &mut egui::text::LayoutJob, glow: NameGlow) {
+    if glow.alpha <= 0.01 || glow.start_byte >= glow.end_byte {
+        return;
+    }
+    let bg = theme::ACCENT.gamma_multiply(0.45 * glow.alpha.clamp(0.0, 1.0));
+    let mut next = Vec::with_capacity(job.sections.len() + 2);
+    for section in std::mem::take(&mut job.sections) {
+        let start = section.byte_range.start;
+        let end = section.byte_range.end;
+        let lo = start.max(glow.start_byte);
+        let hi = end.min(glow.end_byte);
+        if lo >= hi {
+            next.push(section);
+            continue;
+        }
+        if start < lo {
+            let mut left = section.clone();
+            left.byte_range = start..lo;
+            next.push(left);
+        }
+        let mut mid = section.clone();
+        mid.byte_range = lo..hi;
+        mid.format.background = bg;
+        if start < lo {
+            mid.leading_space = 0.0;
+        }
+        next.push(mid);
+        if hi < end {
+            let mut right = section;
+            right.byte_range = hi..end;
+            right.leading_space = 0.0;
+            next.push(right);
+        }
+    }
+    job.sections = next;
 }
 
 fn layout_job(text: &str, font: egui::FontId) -> egui::text::LayoutJob {
@@ -369,5 +423,35 @@ mod tests {
         assert!(pieces("SELECT * FROM t")
             .iter()
             .any(|(tone, text)| { *tone == Tone::Keyword && *text == "FROM" }));
+    }
+
+    #[test]
+    fn a_name_glow_splits_only_the_bytes_it_covers() {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            "SELECT",
+            4.0,
+            egui::TextFormat {
+                font_id: egui::FontId::monospace(14.0),
+                ..Default::default()
+            },
+        );
+        paint_glow(
+            &mut job,
+            NameGlow {
+                start_byte: 2,
+                end_byte: 5,
+                alpha: 1.0,
+            },
+        );
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(job.sections[0].byte_range, 0..2);
+        assert_eq!(job.sections[0].leading_space, 4.0);
+        assert_eq!(job.sections[1].byte_range, 2..5);
+        assert_eq!(job.sections[1].leading_space, 0.0);
+        assert!(job.sections[1].format.background.a() > 0);
+        assert_eq!(job.sections[2].byte_range, 5..6);
+        assert_eq!(job.sections[2].leading_space, 0.0);
+        assert_eq!(job.sections[2].format.background.a(), 0);
     }
 }
