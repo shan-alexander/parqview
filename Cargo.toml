@@ -1,8 +1,8 @@
 [package]
 name = "parqview"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
-description = "Native egui explorer for local Parquet, CSV, and JSON, queried with the DuckDB CLI"
+description = "Native egui explorer for local Parquet, CSV, JSON, Excel, and Arrow"
 license = "MIT"
 repository = "https://github.com/shan-alexander/parqview"
 readme = "README.md"
@@ -23,3 +23,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 anyhow = "1"
 libc = "0.2"
+zip = { version = "2", default-features = false, features = ["deflate"] }

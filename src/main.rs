@@ -11,6 +11,7 @@
 //!   On NixOS, cargo-installed binaries re-exec with nix-ld GUI library paths when needed.
 
 mod app;
+mod book;
 mod derive;
 mod describe;
 mod duck;

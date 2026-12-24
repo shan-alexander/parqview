@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
+use crate::book;
 use crate::derive::{self, DerivedCol};
 use crate::describe;
 use crate::duck::{self, JobControl, QueryResult};
@@ -19,6 +20,7 @@ pub enum JobKind {
         path: PathBuf,
         preview_limit: u64,
         derive_columns: bool,
+        sheet: Option<String>,
     },
     Sql {
         sql: String,
@@ -26,6 +28,7 @@ pub enum JobKind {
     Describe {
         path: PathBuf,
         derive_columns: bool,
+        sheet: Option<String>,
     },
 }
 
@@ -153,12 +156,14 @@ fn execute(kind: JobKind) -> JobOutput {
             path,
             preview_limit,
             derive_columns,
-        } => JobOutput::Open(open_file(path, preview_limit, derive_columns)),
+            sheet,
+        } => JobOutput::Open(open_file(path, preview_limit, derive_columns, sheet)),
         JobKind::Sql { sql } => JobOutput::Sql(run_sql(&sql)),
         JobKind::Describe {
             path,
             derive_columns,
-        } => JobOutput::Describe(run_describe(&path, derive_columns)),
+            sheet,
+        } => JobOutput::Describe(run_describe(&path, derive_columns, sheet.as_deref())),
     }
 }
 
@@ -179,6 +184,10 @@ pub struct LoadedFile {
     pub schema: Option<QueryResult>,
     pub derived: Vec<DerivedCol>,
     pub sql: String,
+    /// Scan that was registered as `data` (hive fallback, sheet grid, or arrow).
+    pub relation: String,
+    pub sheets: Vec<String>,
+    pub sheet: Option<String>,
     pub result: Option<QueryResult>,
     pub status: String,
     pub error: Option<String>,
@@ -190,7 +199,12 @@ pub enum OpenOutcome {
     Loaded(Box<LoadedFile>),
 }
 
-pub fn open_file(path: PathBuf, preview_limit: u64, derive_columns: bool) -> OpenOutcome {
+pub fn open_file(
+    path: PathBuf,
+    preview_limit: u64,
+    derive_columns: bool,
+    sheet: Option<String>,
+) -> OpenOutcome {
     if !path.exists() {
         return OpenOutcome::Rejected {
             message: format!("not found: {}", path.display()),
@@ -199,24 +213,41 @@ pub fn open_file(path: PathBuf, preview_limit: u64, derive_columns: bool) -> Ope
     if !FolderTree::is_tabular(&path) {
         return OpenOutcome::Rejected {
             message: format!(
-                "unsupported type (want parquet/csv/json/jsonl): {}",
+                "unsupported type (want {}): {}",
+                crate::tree::DATA_KINDS,
                 path.display()
             ),
         };
     }
 
-    let relation = match describe::relation_sql(&path) {
-        Ok(sql) => sql,
-        Err(e) => {
-            return OpenOutcome::Rejected {
-                message: e.to_string(),
-            };
-        }
-    };
     let mut error = None;
-    if let Err(e) = describe::register_relation(&relation) {
-        error = Some(format!("open: {e:#}"));
-    }
+    let (relation, sheets, active_sheet) = if book::is_workbook(&path) {
+        match book::load(&path, sheet.as_deref()) {
+            Ok(loaded) => (loaded.relation, loaded.sheets, Some(loaded.sheet)),
+            Err(e) => {
+                return OpenOutcome::Rejected {
+                    message: e.to_string(),
+                };
+            }
+        }
+    } else {
+        let relation = match describe::relation_sql(&path) {
+            Ok(sql) => sql,
+            Err(e) => {
+                return OpenOutcome::Rejected {
+                    message: e.to_string(),
+                };
+            }
+        };
+        let relation = match describe::register_relation(&relation) {
+            Ok(sql) => sql,
+            Err(e) => {
+                error = Some(format!("open: {e:#}"));
+                relation
+            }
+        };
+        (relation, Vec::new(), None)
+    };
     let derived = if derive_columns {
         let columns = derive::list_columns("data").unwrap_or_default();
         derive::detect_derived_from("data", &columns).unwrap_or_default()
@@ -281,6 +312,9 @@ pub fn open_file(path: PathBuf, preview_limit: u64, derive_columns: bool) -> Ope
         schema,
         derived,
         sql,
+        relation,
+        sheets,
+        sheet: active_sheet,
         result,
         status,
         error,
@@ -291,8 +325,12 @@ pub fn run_sql(sql: &str) -> Result<QueryResult, String> {
     duck::query_json(sql).map_err(|e| format!("{e:#}"))
 }
 
-pub fn run_describe(path: &Path, derive_columns: bool) -> Result<(QueryResult, String), String> {
-    describe::describe_table(path, derive_columns).map_err(|e| format!("describe: {e:#}"))
+pub fn run_describe(
+    path: &Path,
+    derive_columns: bool,
+    sheet: Option<&str>,
+) -> Result<(QueryResult, String), String> {
+    describe::describe_table(path, derive_columns, sheet).map_err(|e| format!("describe: {e:#}"))
 }
 
 #[cfg(test)]
@@ -385,8 +423,8 @@ mod tests {
              5,\"$50\"\n",
         )
         .unwrap();
-        let off = open_file(path.clone(), 10, false);
-        let on = open_file(path.clone(), 10, true);
+        let off = open_file(path.clone(), 10, false, None);
+        let on = open_file(path.clone(), 10, true, None);
         let _ = std::fs::remove_file(&path);
         match off {
             OpenOutcome::Loaded(loaded) => {
@@ -465,7 +503,7 @@ mod tests {
                 .join("obt.parquet"),
             "SELECT 20 AS px",
         );
-        let opened = open_file(hive.clone(), 10, false);
+        let opened = open_file(hive.clone(), 10, false, None);
         let _ = std::fs::remove_dir_all(&hive);
         match opened {
             OpenOutcome::Loaded(loaded) => {
@@ -504,7 +542,7 @@ mod tests {
         );
         assert_eq!(duck::count_relation("data").expect("count"), 2);
 
-        let opened = open_file(mixed.clone(), 10, false);
+        let opened = open_file(mixed.clone(), 10, false, None);
         let _ = std::fs::remove_dir_all(&mixed);
         match opened {
             OpenOutcome::Loaded(loaded) => {

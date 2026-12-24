@@ -1,12 +1,12 @@
 # parqview
 
-A native desktop explorer for local Parquet, CSV, TSV, JSON, and JSONL. Point it at a file or a folder, look at the rows, and query them with the DuckDB CLI already on your machine.
+A native desktop explorer for local Parquet, CSV, TSV, JSON, JSONL, Excel, and Arrow. Point it at a file or a folder, look at the rows, and query them with the DuckDB CLI already on your machine.
 
 The window is egui. DuckDB stays a separate `duckdb` process. There is no bundled database library, no WebView, and no AppImage.
 
 ## Features
 
-**Browse.** The folder tree shows `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, and `.sql`, plus directories. Drag a file or folder onto the window. Ctrl+F (Cmd+F on macOS) focuses the name filter and selects its text. Escape clears that filter. Right-click a file or folder and choose **Select \*** to put `SELECT * FROM` that path in the editor. A folder of one file type opens as a dataset. A folder laid out as `key=value` directories opens with those keys as columns. A plain folder stays a plain table.
+**Browse.** The folder tree shows `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.xlsx`, `.arrow`, `.arrows`, `.feather`, and `.sql`, plus directories. Drag a file or folder onto the window. Ctrl+F (Cmd+F on macOS) focuses the name filter and selects its text. Escape clears that filter. Right-click a file or folder and choose **Select \*** to put `SELECT * FROM` that path in the editor. A folder of one file type opens as a dataset. A folder laid out as `key=value` directories opens with those keys as columns. A plain folder stays a plain table. An `.xlsx` workbook opens on its first sheet; the other sheets sit above the grid. A sheet that is not a table still shows its cells. `.arrow`, `.arrows`, and `.feather` open as Arrow IPC.
 
 **Look at a table.** Data and Profile are separate tabs, so Describe does not replace the preview. The schema panel lists names and types. Click a name to insert the quoted identifier at the caret. Click a column header to sort the full result before the row limit. Shift-click adds a secondary sort. **Clear sort** removes that order and reruns the statement. Click a cell to copy it. Long text and JSON open in an inspector. Copy sends the visible grid out as TSV.
 
@@ -18,7 +18,7 @@ The window is egui. DuckDB stays a separate `duckdb` process. There is no bundle
 
 ## Requirements
 
-parqview needs the `duckdb` command on `PATH`. Set `DUCKDB_BIN` if it lives somewhere else.
+parqview needs the `duckdb` command on `PATH`. Set `DUCKDB_BIN` if it lives somewhere else. The first `.xlsx` or Arrow file asks DuckDB to install the `excel` or `nanoarrow` extension. That download happens once.
 
 - **Windows:** install the [DuckDB CLI](https://duckdb.org/install/) and leave `duckdb.exe` on `PATH`.
 - **macOS:** `brew install duckdb`.

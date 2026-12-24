@@ -533,6 +533,10 @@ struct DuckSession {
     stderr_thread: Option<thread::JoinHandle<()>>,
     parked: Option<JobControl>,
     shut: bool,
+    excel: bool,
+    nanoarrow: bool,
+    /// Set while INSTALL/LOAD runs, so that statement does not load itself again.
+    preparing: bool,
 }
 
 impl DuckSession {
@@ -573,7 +577,32 @@ impl DuckSession {
             stderr_thread: Some(stderr_thread),
             parked: None,
             shut: false,
+            excel: false,
+            nanoarrow: false,
+            preparing: false,
         })
+    }
+
+    /// Excel and nanoarrow are downloaded once per process, then loaded again
+    /// after this session is respawned.
+    fn prepare_extensions(&mut self, sql: &str) -> Result<()> {
+        let lower = sql.to_ascii_lowercase();
+        if !self.excel && needs_excel(&lower) {
+            self.install("INSTALL excel; LOAD excel;")?;
+            self.excel = true;
+        }
+        if !self.nanoarrow && needs_arrow(&lower) {
+            self.install("INSTALL nanoarrow FROM community; LOAD nanoarrow;")?;
+            self.nanoarrow = true;
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, sql: &str) -> Result<()> {
+        self.preparing = true;
+        let result = self.exec(sql);
+        self.preparing = false;
+        result.map(|_| ())
     }
 
     fn is_alive(&self) -> bool {
@@ -630,6 +659,9 @@ impl DuckSession {
     /// Run one statement. `Ok("")` means the statement produced no JSON row set
     /// (a view, for example).
     fn exec(&mut self, sql: &str) -> Result<String> {
+        if !self.preparing {
+            self.prepare_extensions(sql)?;
+        }
         let stmt = terminate_sql(sql)?;
         if job_cancelled() {
             return Err(superseded());
@@ -866,6 +898,16 @@ fn marker_token() -> String {
     format!("pvm{:x}{n:x}", std::process::id())
 }
 
+fn needs_excel(sql_lower: &str) -> bool {
+    sql_lower.contains("read_xlsx") || sql_lower.contains(".xlsx")
+}
+
+fn needs_arrow(sql_lower: &str) -> bool {
+    sql_lower.contains("read_arrow")
+        || sql_lower.contains(".feather")
+        || sql_lower.contains(".arrow")
+}
+
 fn terminate_sql(sql: &str) -> Result<String> {
     let t = sql.trim();
     if t.is_empty() {
@@ -1099,6 +1141,16 @@ mod tests {
             duckdb_path(std::path::Path::new(r"\\?\UNC\server\share\file.csv")),
             "//server/share/file.csv"
         );
+    }
+
+    #[test]
+    fn excel_and_arrow_sql_ask_for_their_extensions() {
+        assert!(needs_excel("read_xlsx('book.xlsx', header := true)"));
+        assert!(needs_excel("select * from 'c:/data/book.xlsx'"));
+        assert!(!needs_excel("read_parquet('bars.parquet')"));
+        assert!(needs_arrow("read_arrow('t.feather')"));
+        assert!(needs_arrow("read_arrow('t.arrows')"));
+        assert!(!needs_arrow("read_parquet('bars.parquet')"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Folder tree browser — only surfaces .parquet / .csv / .json / .jsonl / .sql (and dirs).
+//! Folder tree browser. Data files, `.sql`, and directories.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -10,7 +10,12 @@ use eframe::egui;
 use crate::motion;
 use crate::theme;
 
-const SUPPORTED_EXT: &[&str] = &["parquet", "csv", "tsv", "json", "jsonl", "ndjson", "sql"];
+const SUPPORTED_EXT: &[&str] = &[
+    "parquet", "csv", "tsv", "json", "jsonl", "ndjson", "xlsx", "arrow", "arrows", "feather", "sql",
+];
+
+/// Shown when a path is not a table this program can open.
+pub const DATA_KINDS: &str = "parquet/csv/json/jsonl/xlsx/arrow";
 
 #[derive(Debug, Clone)]
 pub struct DirEntry {
@@ -984,6 +989,8 @@ fn file_icon(path: &Path) -> &'static str {
     {
         "parquet" => "▣",
         "csv" | "tsv" => "▦",
+        "xlsx" => "▤",
+        "arrow" | "arrows" | "feather" => "▷",
         "json" => "{ }",
         "jsonl" | "ndjson" => "☰",
         "sql" => "Σ",

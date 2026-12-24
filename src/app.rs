@@ -15,7 +15,7 @@ use crate::motion;
 use crate::theme;
 use crate::tree::{FolderTree, TreeAction};
 
-const IDLE_HINT: &str = "Open a folder · parquet · csv · json · jsonl · sql";
+const IDLE_HINT: &str = "Open a folder · parquet · csv · json · jsonl · xlsx · arrow · sql";
 const PREF_ROOT: &str = "parqview.tree_root";
 const PREF_LIMIT: &str = "parqview.preview_limit";
 const PREF_SCHEMA: &str = "parqview.show_schema";
@@ -53,6 +53,11 @@ struct NameFlash {
 pub struct ParqApp {
     tree: FolderTree,
     open_path: Option<PathBuf>,
+    /// Workbook sheet names. Empty unless the open file is `.xlsx`.
+    sheets: Vec<String>,
+    sheet: Option<String>,
+    /// Relation registered as `data` for the open file.
+    relation: String,
     total_rows: Option<u64>,
     schema: Option<QueryResult>,
     result: Option<QueryResult>,
@@ -117,6 +122,9 @@ impl Default for ParqApp {
         Self {
             tree: FolderTree::default(),
             open_path: None,
+            sheets: Vec::new(),
+            sheet: None,
+            relation: String::new(),
             total_rows: None,
             schema: None,
             result: None,
@@ -244,11 +252,15 @@ impl ParqApp {
 
     /// Fill the editor with `SELECT * FROM` this file or folder. Does not run it.
     fn use_select_star(&mut self, path: &std::path::Path) {
-        let relation = match crate::describe::relation_sql(path) {
-            Ok(sql) => sql,
-            Err(e) => {
-                self.fail_now(e.to_string());
-                return;
+        let relation = if self.open_path.as_deref() == Some(path) && !self.relation.is_empty() {
+            self.relation.clone()
+        } else {
+            match crate::describe::relation_for(path, None) {
+                Ok(sql) => sql,
+                Err(e) => {
+                    self.fail_now(e.to_string());
+                    return;
+                }
             }
         };
         self.sql = derive::select_star_from(&relation, &[], self.preview_limit);
@@ -286,17 +298,29 @@ impl ParqApp {
         }
         if !FolderTree::is_tabular(&path) {
             self.fail_now(format!(
-                "unsupported type (want parquet/csv/json/jsonl): {}",
+                "unsupported type (want {}): {}",
+                crate::tree::DATA_KINDS,
                 path.display()
             ));
             return;
         }
+        let sheet = self.sheet_for(&path);
         self.tree.selected = Some(path.clone());
         self.start_job(JobKind::Open {
             path,
             preview_limit: self.preview_limit,
             derive_columns: self.derive_columns,
+            sheet,
         });
+    }
+
+    /// Keep the current sheet when reopening the same workbook.
+    fn sheet_for(&self, path: &std::path::Path) -> Option<String> {
+        if self.open_path.as_deref() == Some(path) {
+            self.sheet.clone()
+        } else {
+            None
+        }
     }
 
     fn take_drops(&mut self, ctx: &egui::Context) {
@@ -338,7 +362,8 @@ impl ParqApp {
                 self.open_data_file(path);
             }
             DropChoice::Reject => self.fail_now(format!(
-                "unsupported file (want parquet/csv/json/jsonl/sql): {}",
+                "unsupported file (want {}/sql): {}",
+                crate::tree::DATA_KINDS,
                 path.display()
             )),
         }
@@ -394,11 +419,17 @@ impl ParqApp {
                     schema,
                     derived,
                     sql,
+                    relation,
+                    sheets,
+                    sheet,
                     result,
                     status,
                     error,
                 } = *loaded;
                 self.open_path = Some(path.clone());
+                self.relation = relation;
+                self.sheets = sheets;
+                self.sheet = sheet;
                 self.tree.selected = Some(path);
                 self.total_rows = total_rows;
                 self.schema = schema;
@@ -618,7 +649,10 @@ impl ParqApp {
 
     fn run_describe(&mut self) {
         let Some(path) = self.open_path.clone() else {
-            self.fail_now("open a data file first (parquet/csv/json/jsonl)".into());
+            self.fail_now(format!(
+                "open a data file first ({})",
+                crate::tree::DATA_KINDS
+            ));
             return;
         };
         if !FolderTree::is_tabular(&path) {
@@ -627,9 +661,11 @@ impl ParqApp {
         }
         self.inspector = None;
         self.switch_tab(GridTab::Profile);
+        let sheet = self.sheet_for(&path);
         self.start_job(JobKind::Describe {
             path,
             derive_columns: self.derive_columns,
+            sheet,
         });
     }
 
@@ -791,7 +827,7 @@ impl eframe::App for ParqApp {
                             .strong(),
                     );
                     ui.label(
-                        egui::RichText::new("parquet · csv · json · jsonl · sql")
+                        egui::RichText::new("parquet · csv · json · jsonl · xlsx · arrow · sql")
                             .small()
                             .color(theme::TEXT_MUTED),
                     );
@@ -1281,6 +1317,26 @@ impl eframe::App for ParqApp {
                     }
                 });
                 ui.add_space(6.0);
+
+                let mut sheet_pick = None;
+                if self.grid_tab == GridTab::Data && !self.sheets.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for name in &self.sheets {
+                            let on = self.sheet.as_deref() == Some(name.as_str());
+                            if ui.selectable_label(on, name).clicked() && !on {
+                                sheet_pick = Some(name.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some(name) = sheet_pick {
+                    self.sheet = Some(name);
+                    if let Some(path) = self.open_path.clone() {
+                        self.open_data_file(path);
+                    }
+                }
 
                 let banner_open = self.error_banner.is_some();
                 let banner_t = motion::fade(
@@ -3061,12 +3117,40 @@ mod tests {
             schema: None,
             derived: Vec::new(),
             sql: "SELECT 1".into(),
+            relation: "read_parquet('other.parquet')".into(),
+            sheets: Vec::new(),
+            sheet: None,
             result: Some(tiny_result("n", "1")),
             status: "opened".into(),
             error: None,
         })));
         assert!(app.profile.is_none(), "a new file drops the old profile");
         assert_eq!(app.grid_tab, GridTab::Data);
+        assert!(app.sheets.is_empty());
+    }
+
+    #[test]
+    fn opening_a_workbook_keeps_the_sheet_list() {
+        let mut app = ParqApp::default();
+        app.apply_open(OpenOutcome::Loaded(Box::new(LoadedFile {
+            path: PathBuf::from("book.xlsx"),
+            total_rows: Some(3),
+            schema: None,
+            derived: Vec::new(),
+            sql: "SELECT * FROM data LIMIT 100".into(),
+            relation: "read_xlsx('book.xlsx', sheet := 'Notes & Ideas', header := false)".into(),
+            sheets: vec!["Sales".into(), "Notes & Ideas".into()],
+            sheet: Some("Notes & Ideas".into()),
+            result: Some(tiny_result("A", "Quarterly notes")),
+            status: "opened".into(),
+            error: None,
+        })));
+        assert_eq!(
+            app.sheets,
+            vec!["Sales".to_string(), "Notes & Ideas".to_string()]
+        );
+        assert_eq!(app.sheet.as_deref(), Some("Notes & Ideas"));
+        assert!(app.relation.contains("Notes & Ideas"));
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
+use crate::book;
 use crate::derive::{self, DerivedCol};
 use crate::duck::{self, path_sql, Cell, QueryResult};
 
@@ -20,9 +21,17 @@ struct ColMeta {
 /// One DESCRIBE, one aggregate over every column, and one grain check.
 /// `derive_columns` adds the currency and numeric-string sample. The aggregate
 /// replaces a per-column `UNION ALL`.
-pub fn describe_table(path: &Path, derive_columns: bool) -> Result<(QueryResult, String)> {
-    let relation = relation_sql(path)?;
-    register_relation(&relation)?;
+pub fn describe_table(
+    path: &Path,
+    derive_columns: bool,
+    sheet: Option<&str>,
+) -> Result<(QueryResult, String)> {
+    if book::is_workbook(path) {
+        book::load(path, sheet)?;
+    } else {
+        let relation = relation_sql(path)?;
+        register_relation(&relation)?;
+    }
     let base = "data";
     let described = derive::list_columns(base)?;
     let derived = if derive_columns {
@@ -472,14 +481,19 @@ fn grain_note(grain: &[String], stats: Option<&GrainStats>, n: u64) -> String {
 /// A directory is a parquet glob, a csv/tsv glob, or an error when those files
 /// are missing or mixed together.
 pub fn relation_sql(path: &Path) -> Result<String> {
+    relation_for(path, None)
+}
+
+/// Like [`relation_sql`], with an Excel sheet name when the file is a workbook.
+pub fn relation_for(path: &Path, sheet: Option<&str>) -> Result<String> {
     if path.is_dir() {
         folder_relation(path)
     } else {
-        Ok(file_relation(path))
+        file_relation(path, sheet)
     }
 }
 
-fn file_relation(path: &Path) -> String {
+fn file_relation(path: &Path, sheet: Option<&str>) -> Result<String> {
     let p = path_sql(path);
     let ext = path
         .extension()
@@ -487,11 +501,93 @@ fn file_relation(path: &Path) -> String {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "jsonl" | "ndjson" => format!("read_json_auto({p}, format := 'newline_delimited')"),
-        "json" => format!("read_json_auto({p})"),
-        "csv" | "tsv" => format!("read_csv_auto({p}, header := true)"),
-        _ => p,
+        "jsonl" | "ndjson" => Ok(format!(
+            "read_json_auto({p}, format := 'newline_delimited')"
+        )),
+        "json" => Ok(format!("read_json_auto({p})")),
+        "csv" | "tsv" => Ok(format!("read_csv_auto({p}, header := true)")),
+        "xlsx" => book::table_relation(path, sheet),
+        "arrow" | "arrows" | "feather" => Ok(arrow_scan(&p)),
+        _ => Ok(p),
     }
+}
+
+fn arrow_scan(path_literal: &str) -> String {
+    format!("read_arrow({path_literal}, hive_partitioning := false, union_by_name := true)")
+}
+
+fn note_arrow_ext(path: &Path, exts: &mut Vec<&'static str>) {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return;
+    };
+    let label = match ext.to_ascii_lowercase().as_str() {
+        "arrow" => "arrow",
+        "arrows" => "arrows",
+        "feather" => "feather",
+        _ => return,
+    };
+    if !exts.contains(&label) {
+        exts.push(label);
+    }
+}
+
+fn collect_arrow_exts(dir: &Path) -> Vec<&'static str> {
+    let mut exts = Vec::new();
+    let mut budget = 2000u32;
+    walk_arrow_exts(dir, &mut exts, &mut budget);
+    exts
+}
+
+fn walk_arrow_exts(dir: &Path, exts: &mut Vec<&'static str>, budget: &mut u32) {
+    if *budget == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        if *budget == 0 {
+            return;
+        }
+        if ent.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = ent.path();
+        if path.is_dir() {
+            *budget = budget.saturating_sub(1);
+            walk_arrow_exts(&path, exts, budget);
+        } else if folder_kind(&path) == Some(FolderKind::Arrow) {
+            note_arrow_ext(&path, exts);
+        }
+    }
+}
+
+fn arrow_relation(dir: &Path, recursive: bool, exts: &[&str]) -> String {
+    let scans: Vec<String> = exts
+        .iter()
+        .map(|ext| {
+            let pattern = if recursive {
+                format!("**/*.{ext}")
+            } else {
+                format!("*.{ext}")
+            };
+            let literal = format!("'{}'", sql_glob(dir, &pattern));
+            arrow_scan(&literal)
+        })
+        .collect();
+    if scans.is_empty() {
+        let pattern = if recursive { "**/*.arrow" } else { "*.arrow" };
+        return arrow_scan(&format!("'{}'", sql_glob(dir, pattern)));
+    }
+    if scans.len() == 1 {
+        return scans.into_iter().next().unwrap_or_default();
+    }
+    let union = scans
+        .iter()
+        .map(|scan| format!("SELECT * FROM {scan}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL BY NAME ");
+    format!("({union})")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -499,6 +595,7 @@ enum FolderKind {
     Parquet,
     Csv,
     Tsv,
+    Arrow,
 }
 
 fn folder_kind(path: &Path) -> Option<FolderKind> {
@@ -507,6 +604,7 @@ fn folder_kind(path: &Path) -> Option<FolderKind> {
         "parquet" => Some(FolderKind::Parquet),
         "csv" => Some(FolderKind::Csv),
         "tsv" => Some(FolderKind::Tsv),
+        "arrow" | "arrows" | "feather" => Some(FolderKind::Arrow),
         _ => None,
     }
 }
@@ -515,6 +613,8 @@ fn folder_relation(dir: &Path) -> Result<String> {
     let mut parquet = false;
     let mut csv = false;
     let mut tsv = false;
+    let mut xlsx = false;
+    let mut arrow_exts: Vec<&'static str> = Vec::new();
     let mut subdirs = false;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for ent in rd.flatten() {
@@ -532,15 +632,24 @@ fn folder_relation(dir: &Path) -> Result<String> {
                 Some(FolderKind::Parquet) => parquet = true,
                 Some(FolderKind::Csv) => csv = true,
                 Some(FolderKind::Tsv) => tsv = true,
+                Some(FolderKind::Arrow) => note_arrow_ext(&path, &mut arrow_exts),
+                None if book::is_workbook(&path) => xlsx = true,
                 None => {}
             }
         }
     }
+    let arrow = !arrow_exts.is_empty();
     if parquet && (csv || tsv) {
         bail!("folder mixes parquet and csv files");
     }
+    if parquet && arrow {
+        bail!("folder mixes parquet and arrow files");
+    }
     if csv && tsv {
         bail!("folder mixes .csv and .tsv files");
+    }
+    if (csv || tsv) && arrow {
+        bail!("folder mixes csv and arrow files");
     }
     if parquet {
         return Ok(parquet_glob(dir, false));
@@ -551,6 +660,12 @@ fn folder_relation(dir: &Path) -> Result<String> {
     if tsv {
         return Ok(delimited_glob(dir, "tsv", false));
     }
+    if arrow {
+        return Ok(arrow_relation(dir, false, &arrow_exts));
+    }
+    if xlsx {
+        bail!("open an .xlsx file; a folder of workbooks is not one table");
+    }
     if subdirs {
         let mut budget = 2000u32;
         if let Some(kind) = first_nested_kind(dir, 8, &mut budget) {
@@ -558,6 +673,7 @@ fn folder_relation(dir: &Path) -> Result<String> {
                 FolderKind::Parquet => parquet_glob(dir, true),
                 FolderKind::Csv => delimited_glob(dir, "csv", true),
                 FolderKind::Tsv => delimited_glob(dir, "tsv", true),
+                FolderKind::Arrow => arrow_relation(dir, true, &collect_arrow_exts(dir)),
             });
         }
     }
@@ -816,7 +932,7 @@ mod tests {
         if !p.exists() {
             return;
         }
-        let (r, summary) = describe_table(&p, true).expect("describe");
+        let (r, summary) = describe_table(&p, true, None).expect("describe");
         assert!(!r.rows.is_empty(), "expected profile rows");
         assert!(summary.contains("grain"), "{summary}");
         let has_id = r
@@ -846,7 +962,7 @@ mod tests {
         if !p.exists() {
             return;
         }
-        let (r, summary) = describe_table(&p, true).expect("describe dir");
+        let (r, summary) = describe_table(&p, true, None).expect("describe dir");
         assert!(!r.rows.is_empty(), "expected profile rows");
         assert!(summary.contains("describe"), "{summary}");
     }
@@ -902,7 +1018,7 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             return;
         }
-        let (plain, plain_summary) = describe_table(&path, false).expect("describe");
+        let (plain, plain_summary) = describe_table(&path, false, None).expect("describe");
         assert!(plain_summary.contains("(+0 derived)"), "{plain_summary}");
         let plain_names: Vec<&str> = plain
             .rows
@@ -913,7 +1029,7 @@ mod tests {
             plain_names.iter().all(|n| !n.contains("currency")),
             "{plain_names:?}"
         );
-        let (profile, summary) = describe_table(&path, true).expect("describe");
+        let (profile, summary) = describe_table(&path, true, None).expect("describe");
         let _ = std::fs::remove_file(&path);
         assert!(summary.contains("5 rows"), "{summary}");
         assert!(summary.contains("unique grain"), "{summary}");
@@ -1295,5 +1411,62 @@ mod tests {
         let recovered =
             duck::query_json(&format!("SELECT count(*)::BIGINT AS n FROM {plain}")).expect("plain");
         assert_eq!(recovered.get(&recovered.rows[0], "n"), Some("2"));
+    }
+
+    #[test]
+    fn arrow_reads_use_nanoarrow_and_xlsx_folders_stay_files() {
+        let feather = relation_sql(Path::new("bars.feather")).expect("feather");
+        assert!(feather.contains("read_arrow"), "{feather}");
+        assert!(feather.contains("hive_partitioning := false"), "{feather}");
+
+        let dir = temp_workspace();
+        std::fs::write(dir.0.join("a.arrow"), b"").unwrap();
+        std::fs::write(dir.0.join("b.feather"), b"").unwrap();
+        let mixed = relation_sql(&dir.0).expect("arrow folder");
+        assert!(mixed.contains("*.arrow"), "{mixed}");
+        assert!(mixed.contains("*.feather"), "{mixed}");
+        assert!(mixed.contains("UNION ALL BY NAME"), "{mixed}");
+        assert!(mixed.contains("hive_partitioning := false"), "{mixed}");
+
+        let books = temp_workspace();
+        std::fs::write(books.0.join("book.xlsx"), b"").unwrap();
+        let err = relation_sql(&books.0).expect_err("xlsx folder").to_string();
+        assert!(err.contains("folder of workbooks"), "{err}");
+
+        if !duckdb_ready() {
+            return;
+        }
+        let arrows = temp_workspace();
+        write_arrow(&arrows.0.join("a.arrow"), "SELECT 1 AS id, 'a' AS name");
+        write_arrow(&arrows.0.join("b.arrow"), "SELECT 2 AS id, 'b' AS name");
+        let scan = relation_sql(&arrows.0).expect("arrow folder");
+        let rows = duck::query_json(&format!("SELECT * FROM {scan}")).expect("arrow query");
+        assert_eq!(rows.rows.len(), 2, "{:?}", rows.columns);
+        assert!(rows.columns.iter().any(|c| c == "id"), "{:?}", rows.columns);
+
+        let one = arrows.0.join("a.feather");
+        write_arrow(&one, "SELECT 7 AS id");
+        let feather = relation_sql(&one).expect("feather file");
+        let feather_rows = duck::query_json(&format!("SELECT * FROM {feather}")).expect("feather");
+        assert_eq!(feather_rows.rows.len(), 1);
+        assert_eq!(feather_rows.get(&feather_rows.rows[0], "id"), Some("7"));
+    }
+
+    fn write_arrow(path: &std::path::Path, select_sql: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let dest = duck::duckdb_path(path).replace('\'', "''");
+        let sql = format!("LOAD nanoarrow; COPY ({select_sql}) TO '{dest}' (FORMAT arrow)");
+        let out = std::process::Command::new(duck::duckdb_bin())
+            .arg("-c")
+            .arg(sql)
+            .output()
+            .expect("spawn duckdb");
+        assert!(
+            out.status.success(),
+            "write arrow: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
