@@ -214,7 +214,7 @@ pub fn open_file(path: PathBuf, preview_limit: u64, derive_columns: bool) -> Ope
         }
     };
     let mut error = None;
-    if let Err(e) = duck::register_data(&relation) {
+    if let Err(e) = describe::register_relation(&relation) {
         error = Some(format!("open: {e:#}"));
     }
     let derived = if derive_columns {
@@ -402,6 +402,123 @@ mod tests {
                     "currency strings should be derived: {}",
                     loaded.sql
                 );
+            }
+            OpenOutcome::Rejected { message } => panic!("{message}"),
+        }
+    }
+
+    fn duckdb_ready() -> bool {
+        std::process::Command::new(duck::duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    fn write_parquet(path: &std::path::Path, select_sql: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let dest = duck::duckdb_path(path).replace('\'', "''");
+        let sql = format!("COPY ({select_sql}) TO '{dest}' (FORMAT PARQUET)");
+        let out = std::process::Command::new(duck::duckdb_bin())
+            .arg("-c")
+            .arg(sql)
+            .output()
+            .expect("spawn duckdb");
+        assert!(
+            out.status.success(),
+            "write parquet: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "parqview-hive-open-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn open_file_reads_hive_keys_and_falls_back_when_hive_fails() {
+        if !duckdb_ready() {
+            return;
+        }
+        let hive = temp_dir();
+        write_parquet(
+            &hive
+                .join("symbol=AAPL")
+                .join("timeframe=5m")
+                .join("obt.parquet"),
+            "SELECT 10 AS px",
+        );
+        write_parquet(
+            &hive
+                .join("symbol=AAOI")
+                .join("timeframe=15m")
+                .join("obt.parquet"),
+            "SELECT 20 AS px",
+        );
+        let opened = open_file(hive.clone(), 10, false);
+        let _ = std::fs::remove_dir_all(&hive);
+        match opened {
+            OpenOutcome::Loaded(loaded) => {
+                assert!(loaded.error.is_none(), "{:?}", loaded.error);
+                let schema = loaded.schema.expect("schema");
+                let names: Vec<_> = schema
+                    .rows
+                    .iter()
+                    .filter_map(|row| schema.get(row, "column_name"))
+                    .collect();
+                assert!(names.contains(&"symbol"), "{names:?}");
+                assert!(names.contains(&"timeframe"), "{names:?}");
+                assert!(names.contains(&"px"), "{names:?}");
+                assert_eq!(loaded.total_rows, Some(2));
+            }
+            OpenOutcome::Rejected { message } => panic!("{message}"),
+        }
+
+        let mixed = temp_dir();
+        write_parquet(
+            &mixed.join("symbol=AAPL").join("a.parquet"),
+            "SELECT 1 AS px",
+        );
+        write_parquet(&mixed.join("region=US").join("b.parquet"), "SELECT 2 AS px");
+        let relation = describe::relation_sql(&mixed).expect("relation");
+        let forced = if relation.contains("hive_partitioning := false") {
+            relation.replace("hive_partitioning := false", "hive_partitioning := true")
+        } else {
+            relation
+        };
+        assert!(forced.contains("hive_partitioning := true"), "{forced}");
+        let registered = describe::register_relation(&forced).expect("plain fallback");
+        assert!(
+            registered.contains("hive_partitioning := false"),
+            "{registered}"
+        );
+        assert_eq!(duck::count_relation("data").expect("count"), 2);
+
+        let opened = open_file(mixed.clone(), 10, false);
+        let _ = std::fs::remove_dir_all(&mixed);
+        match opened {
+            OpenOutcome::Loaded(loaded) => {
+                assert!(loaded.error.is_none(), "{:?}", loaded.error);
+                assert_eq!(loaded.total_rows, Some(2));
+                let schema = loaded.schema.expect("schema");
+                let names: Vec<_> = schema
+                    .rows
+                    .iter()
+                    .filter_map(|row| schema.get(row, "column_name"))
+                    .collect();
+                assert!(names.contains(&"px"), "{names:?}");
+                assert!(!names.contains(&"symbol"), "{names:?}");
+                assert!(!names.contains(&"region"), "{names:?}");
             }
             OpenOutcome::Rejected { message } => panic!("{message}"),
         }

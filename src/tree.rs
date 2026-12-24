@@ -112,12 +112,38 @@ impl FolderTree {
     }
 
     pub fn dir_has_tabular(dir: &Path) -> bool {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && (Self::is_supported(&p) && !Self::is_sql(&p)) {
-                    return true;
-                }
+        // Hive layouts keep files under key=value directories, not in the root.
+        let mut budget = 2000u32;
+        Self::dir_has_tabular_at(dir, 8, &mut budget)
+    }
+
+    fn dir_has_tabular_at(dir: &Path, depth: u32, budget: &mut u32) -> bool {
+        if depth == 0 || *budget == 0 {
+            return false;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return false;
+        };
+        let mut subdirs = Vec::new();
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = ent.path();
+            if path.is_dir() {
+                subdirs.push(path);
+            } else if Self::is_supported(&path) && !Self::is_sql(&path) {
+                return true;
+            }
+        }
+        for sub in subdirs {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            if Self::dir_has_tabular_at(&sub, depth - 1, budget) {
+                return true;
             }
         }
         false
@@ -987,6 +1013,20 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         TempDir(path)
+    }
+
+    #[test]
+    fn a_hive_folder_is_tabular_and_an_empty_one_is_not() {
+        let hive = temp_workspace();
+        let part = hive.0.join("symbol=AAPL").join("timeframe=5m");
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::write(part.join("obt.parquet"), b"").unwrap();
+        assert!(FolderTree::is_tabular(&hive.0));
+
+        let empty = temp_workspace();
+        std::fs::create_dir(empty.0.join("notes")).unwrap();
+        std::fs::write(empty.0.join("notes").join("readme.txt"), b"hi").unwrap();
+        assert!(!FolderTree::is_tabular(&empty.0));
     }
 
     #[test]

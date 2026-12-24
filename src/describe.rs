@@ -22,7 +22,7 @@ struct ColMeta {
 /// replaces a per-column `UNION ALL`.
 pub fn describe_table(path: &Path, derive_columns: bool) -> Result<(QueryResult, String)> {
     let relation = relation_sql(path)?;
-    duck::register_data(&relation)?;
+    register_relation(&relation)?;
     let base = "data";
     let described = derive::list_columns(base)?;
     let derived = if derive_columns {
@@ -601,10 +601,146 @@ fn parquet_glob(dir: &Path, recursive: bool) -> String {
     } else {
         "*.parquet"
     };
+    // Explicit on both sides. DuckDB's default flips between versions, and
+    // `true` errors when a hive folder also contains a loose file.
+    let hive = if hive_consistent(dir, recursive) {
+        "true"
+    } else {
+        "false"
+    };
     format!(
-        "read_parquet('{}', union_by_name := true)",
+        "read_parquet('{}', hive_partitioning := {hive}, union_by_name := true)",
         sql_glob(dir, pattern)
     )
+}
+
+/// Drop hive partitioning so a mixed or oddly typed folder still opens.
+pub fn without_hive(sql: &str) -> Option<String> {
+    const ON: &str = "hive_partitioning := true";
+    if !sql.contains(ON) {
+        return None;
+    }
+    Some(sql.replace(ON, "hive_partitioning := false"))
+}
+
+/// Point the `data` view at `relation`. If a hive scan fails, register the
+/// plain scan once and keep that.
+pub fn register_relation(relation: &str) -> Result<String> {
+    match duck::register_data(relation) {
+        Ok(()) => Ok(relation.to_string()),
+        Err(first) => {
+            let Some(plain) = without_hive(relation) else {
+                return Err(first);
+            };
+            duck::register_data(&plain)?;
+            Ok(plain)
+        }
+    }
+}
+
+/// Hive reads stay on only when every parquet file shares one key sequence.
+///
+/// `symbol=AAPL/timeframe=5m` beside `region=US` is a plain folder: DuckDB
+/// rejects that mix when `hive_partitioning` is true.
+fn hive_consistent(dir: &Path, recursive: bool) -> bool {
+    let prefix = hive_key_names(dir);
+    if !recursive {
+        return !prefix.is_empty();
+    }
+    let mut first: Option<Vec<String>> = None;
+    let mut saw = false;
+    let mut mismatch = false;
+    let mut budget = 50_000u32;
+    walk_hive_keys(
+        dir,
+        &prefix,
+        &mut first,
+        &mut saw,
+        &mut mismatch,
+        &mut budget,
+    );
+    if mismatch || !saw {
+        return false;
+    }
+    first.is_some_and(|keys| !keys.is_empty())
+}
+
+fn hive_key_names(path: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    for component in path.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        if let Some(key) = hive_key(&name.to_string_lossy()) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+fn hive_key(name: &str) -> Option<String> {
+    if !is_hive_segment(name) {
+        return None;
+    }
+    name.split_once('=').map(|(key, _)| key.to_string())
+}
+
+fn is_hive_segment(name: &str) -> bool {
+    let Some((key, value)) = name.split_once('=') else {
+        return false;
+    };
+    !value.is_empty() && is_hive_key(key)
+}
+
+fn is_hive_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn walk_hive_keys(
+    dir: &Path,
+    prefix: &[String],
+    first: &mut Option<Vec<String>>,
+    saw: &mut bool,
+    mismatch: &mut bool,
+    budget: &mut u32,
+) {
+    if *mismatch || *budget == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        if *mismatch || *budget == 0 {
+            return;
+        }
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = ent.path();
+        if path.is_dir() {
+            *budget = budget.saturating_sub(1);
+            let mut next = prefix.to_vec();
+            if let Some(key) = hive_key(&name) {
+                next.push(key);
+            }
+            walk_hive_keys(&path, &next, first, saw, mismatch, budget);
+        } else if folder_kind(&path) == Some(FolderKind::Parquet) {
+            *saw = true;
+            match first {
+                None => *first = Some(prefix.to_vec()),
+                Some(seen) if seen.as_slice() != prefix => *mismatch = true,
+                _ => {}
+            }
+        }
+    }
 }
 
 fn delimited_glob(dir: &Path, ext: &str, recursive: bool) -> String {
@@ -898,6 +1034,10 @@ mod tests {
         assert!(parquet_sql.contains("read_parquet"), "{parquet_sql}");
         assert!(parquet_sql.contains("*.parquet"), "{parquet_sql}");
         assert!(!parquet_sql.contains("**"), "{parquet_sql}");
+        assert!(
+            parquet_sql.contains("hive_partitioning := false"),
+            "{parquet_sql}"
+        );
 
         let csv_dir = temp_workspace();
         std::fs::write(csv_dir.0.join("a.csv"), "id\n1\n").unwrap();
@@ -919,6 +1059,14 @@ mod tests {
         std::fs::write(hive.0.join("part").join("rows.parquet"), b"").unwrap();
         let hive_sql = relation_sql(&hive.0).expect("nested parquet");
         assert!(hive_sql.contains("**/*.parquet"), "{hive_sql}");
+        assert!(
+            !hive_sql.contains("hive_partitioning := true"),
+            "{hive_sql}"
+        );
+        assert!(
+            hive_sql.contains("hive_partitioning := false"),
+            "{hive_sql}"
+        );
 
         let mixed = temp_workspace();
         std::fs::write(mixed.0.join("a.parquet"), b"").unwrap();
@@ -930,6 +1078,91 @@ mod tests {
         std::fs::write(empty.0.join("notes.json"), "{}\n").unwrap();
         let empty_err = relation_sql(&empty.0).expect_err("json only").to_string();
         assert!(empty_err.contains("no parquet or csv files"), "{empty_err}");
+    }
+
+    #[test]
+    fn hive_folders_opt_in_and_plain_folders_stay_off() {
+        let flat = temp_workspace();
+        std::fs::write(flat.0.join("symbol=AAPL.parquet"), b"").unwrap();
+        let flat_sql = relation_sql(&flat.0).expect("equals in a filename");
+        assert!(
+            flat_sql.contains("hive_partitioning := false"),
+            "{flat_sql}"
+        );
+
+        let leaf = temp_workspace();
+        let leaf_dir = leaf.0.join("symbol=AAPL").join("timeframe=5m");
+        std::fs::create_dir_all(&leaf_dir).unwrap();
+        std::fs::write(leaf_dir.join("obt.parquet"), b"").unwrap();
+        let leaf_sql = relation_sql(&leaf_dir).expect("leaf hive folder");
+        assert!(leaf_sql.contains("hive_partitioning := true"), "{leaf_sql}");
+        assert!(leaf_sql.contains("*.parquet"), "{leaf_sql}");
+        assert!(!leaf_sql.contains("**"), "{leaf_sql}");
+
+        let hive = temp_workspace();
+        for (symbol, timeframe) in [("AAPL", "5m"), ("AAOI", "15m")] {
+            let part = hive
+                .0
+                .join(format!("symbol={symbol}"))
+                .join(format!("timeframe={timeframe}"));
+            std::fs::create_dir_all(&part).unwrap();
+            std::fs::write(part.join("obt.parquet"), b"").unwrap();
+        }
+        let hive_sql = relation_sql(&hive.0).expect("hive folder");
+        assert!(hive_sql.contains("hive_partitioning := true"), "{hive_sql}");
+        assert!(hive_sql.contains("union_by_name := true"), "{hive_sql}");
+
+        let parent = hive.0.join("symbol=AAPL");
+        let parent_sql = relation_sql(&parent).expect("opened inside a hive tree");
+        assert!(
+            parent_sql.contains("hive_partitioning := true"),
+            "{parent_sql}"
+        );
+
+        let mixed = temp_workspace();
+        let loose = mixed.0.join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::write(loose.join("file.parquet"), b"").unwrap();
+        let parted = mixed.0.join("symbol=AAPL").join("timeframe=5m");
+        std::fs::create_dir_all(&parted).unwrap();
+        std::fs::write(parted.join("obt.parquet"), b"").unwrap();
+        let mixed_sql = relation_sql(&mixed.0).expect("mixed hive folder");
+        assert!(
+            mixed_sql.contains("hive_partitioning := false"),
+            "{mixed_sql}"
+        );
+
+        let uneven = temp_workspace();
+        std::fs::create_dir_all(uneven.0.join("symbol=AAPL")).unwrap();
+        std::fs::write(uneven.0.join("symbol=AAPL").join("a.parquet"), b"").unwrap();
+        std::fs::create_dir_all(uneven.0.join("region=US")).unwrap();
+        std::fs::write(uneven.0.join("region=US").join("b.parquet"), b"").unwrap();
+        let uneven_sql = relation_sql(&uneven.0).expect("different hive keys");
+        assert!(
+            uneven_sql.contains("hive_partitioning := false"),
+            "{uneven_sql}"
+        );
+
+        let blank = temp_workspace();
+        std::fs::create_dir_all(blank.0.join("symbol=")).unwrap();
+        std::fs::write(blank.0.join("symbol=").join("a.parquet"), b"").unwrap();
+        let blank_sql = relation_sql(&blank.0).expect("empty hive value");
+        assert!(
+            blank_sql.contains("hive_partitioning := false"),
+            "{blank_sql}"
+        );
+    }
+
+    #[test]
+    fn without_hive_only_flips_an_enabled_flag() {
+        let on = "read_parquet('x', hive_partitioning := true, union_by_name := true)";
+        let off = without_hive(on).expect("flag");
+        assert_eq!(
+            off,
+            "read_parquet('x', hive_partitioning := false, union_by_name := true)"
+        );
+        assert!(without_hive(&off).is_none());
+        assert!(without_hive("read_csv_auto('x')").is_none());
     }
 
     #[test]
@@ -948,5 +1181,119 @@ mod tests {
         let counted = duck::query_json(&format!("SELECT count(*)::BIGINT AS n FROM {relation}"))
             .expect("count csv folder");
         assert_eq!(counted.get(&counted.rows[0], "n"), Some("2"));
+    }
+
+    fn duckdb_ready() -> bool {
+        std::process::Command::new(duck::duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    fn write_parquet(path: &std::path::Path, select_sql: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let dest = duck::duckdb_path(path).replace('\'', "''");
+        let sql = format!("COPY ({select_sql}) TO '{dest}' (FORMAT PARQUET)");
+        let out = std::process::Command::new(duck::duckdb_bin())
+            .arg("-c")
+            .arg(sql)
+            .output()
+            .expect("spawn duckdb");
+        assert!(
+            out.status.success(),
+            "write parquet: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn hive_and_plain_folders_both_query() {
+        if !duckdb_ready() {
+            return;
+        }
+        let hive = temp_workspace();
+        write_parquet(
+            &hive
+                .0
+                .join("symbol=AAPL")
+                .join("timeframe=5m")
+                .join("obt.parquet"),
+            "SELECT 10 AS px",
+        );
+        write_parquet(
+            &hive
+                .0
+                .join("symbol=AAOI")
+                .join("timeframe=15m")
+                .join("obt.parquet"),
+            "SELECT 20 AS px",
+        );
+        let hive_sql = relation_sql(&hive.0).expect("hive");
+        assert!(hive_sql.contains("hive_partitioning := true"), "{hive_sql}");
+        let rows = duck::query_json(&format!("SELECT * FROM {hive_sql}")).expect("hive query");
+        assert!(
+            rows.columns.iter().any(|c| c == "symbol"),
+            "{:?}",
+            rows.columns
+        );
+        assert!(
+            rows.columns.iter().any(|c| c == "timeframe"),
+            "{:?}",
+            rows.columns
+        );
+        assert_eq!(rows.rows.len(), 2);
+
+        let leaf = hive.0.join("symbol=AAPL").join("timeframe=5m");
+        let leaf_sql = relation_sql(&leaf).expect("leaf");
+        let leaf_rows = duck::query_json(&format!("SELECT * FROM {leaf_sql}")).expect("leaf query");
+        assert!(
+            leaf_rows.columns.iter().any(|c| c == "symbol"),
+            "parent key stays visible: {:?}",
+            leaf_rows.columns
+        );
+        assert!(leaf_rows.columns.iter().any(|c| c == "timeframe"));
+
+        let flat = temp_workspace();
+        write_parquet(&flat.0.join("a.parquet"), "SELECT 1 AS px");
+        write_parquet(&flat.0.join("b.parquet"), "SELECT 2 AS px");
+        let flat_sql = relation_sql(&flat.0).expect("flat");
+        let flat_rows = duck::query_json(&format!("SELECT * FROM {flat_sql}")).expect("flat query");
+        assert_eq!(flat_rows.rows.len(), 2);
+        assert!(
+            !flat_rows.columns.iter().any(|c| c == "symbol"),
+            "{:?}",
+            flat_rows.columns
+        );
+
+        let mixed = temp_workspace();
+        write_parquet(
+            &mixed.0.join("loose").join("file.parquet"),
+            "SELECT 3 AS px",
+        );
+        write_parquet(
+            &mixed.0.join("symbol=AAPL").join("obt.parquet"),
+            "SELECT 4 AS px",
+        );
+        let mixed_sql = relation_sql(&mixed.0).expect("mixed");
+        assert!(
+            mixed_sql.contains("hive_partitioning := false"),
+            "{mixed_sql}"
+        );
+        let mixed_rows =
+            duck::query_json(&format!("SELECT * FROM {mixed_sql}")).expect("mixed query");
+        assert_eq!(mixed_rows.rows.len(), 2);
+        assert!(!mixed_rows.columns.iter().any(|c| c == "symbol"));
+
+        let forced = mixed_sql.replace("hive_partitioning := false", "hive_partitioning := true");
+        assert!(
+            duck::query_json(&format!("SELECT * FROM {forced}")).is_err(),
+            "explicit hive on a mixed folder should fail"
+        );
+        let plain = without_hive(&forced).expect("fallback sql");
+        let recovered =
+            duck::query_json(&format!("SELECT count(*)::BIGINT AS n FROM {plain}")).expect("plain");
+        assert_eq!(recovered.get(&recovered.rows[0], "n"), Some("2"));
     }
 }

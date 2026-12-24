@@ -6,7 +6,7 @@ The window is egui. DuckDB stays a separate `duckdb` process. There is no bundle
 
 ## Features
 
-**Browse.** The folder tree shows `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, and `.sql`, plus directories. Drag a file or folder onto the window. Ctrl+F (Cmd+F on macOS) focuses the name filter and selects its text. Escape clears that filter. Right-click a file or folder and choose **Select \*** to put `SELECT * FROM` that path in the editor. A folder of one file type opens as a dataset.
+**Browse.** The folder tree shows `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, and `.sql`, plus directories. Drag a file or folder onto the window. Ctrl+F (Cmd+F on macOS) focuses the name filter and selects its text. Escape clears that filter. Right-click a file or folder and choose **Select \*** to put `SELECT * FROM` that path in the editor. A folder of one file type opens as a dataset. A folder laid out as `key=value` directories opens with those keys as columns. A plain folder stays a plain table.
 
 **Look at a table.** Data and Profile are separate tabs, so Describe does not replace the preview. The schema panel lists names and types. Click a name to insert the quoted identifier at the caret. Click a column header to sort the full result before the row limit. Shift-click adds a secondary sort. **Clear sort** removes that order and reruns the statement. Click a cell to copy it. Long text and JSON open in an inspector. Copy sends the visible grid out as TSV.
 
