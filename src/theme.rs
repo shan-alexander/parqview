@@ -104,7 +104,6 @@ pub struct Palette {
     pub accent: Color32,
     pub accent_dim: Color32,
     /// Text drawn on top of `accent`.
-    #[allow(dead_code)] // Palette field kept for the motion branch stacked on this one.
     pub on_accent: Color32,
     pub ok: Color32,
     pub err: Color32,
@@ -226,7 +225,6 @@ pub fn startup_look(saved: Option<&str>) -> Look {
     }
 }
 
-#[allow(dead_code)] // Palette accessor kept for the motion branch stacked on this one.
 pub fn look() -> Look {
     palette().look
 }
@@ -240,7 +238,6 @@ pub fn bg_panel() -> Color32 {
 pub fn bg_raised() -> Color32 {
     palette().raised
 }
-#[allow(dead_code)] // Palette accessor kept for the motion branch stacked on this one.
 pub fn hover() -> Color32 {
     palette().hover
 }
@@ -268,7 +265,6 @@ pub fn accent() -> Color32 {
 pub fn accent_dim() -> Color32 {
     palette().accent_dim
 }
-#[allow(dead_code)] // Palette accessor kept for the motion branch stacked on this one.
 pub fn on_accent() -> Color32 {
     palette().on_accent
 }
