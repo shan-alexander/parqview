@@ -192,6 +192,7 @@ pub fn sql_toggle(ui: &mut egui::Ui, motion_on: bool, open: bool) -> egui::Respo
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+#[allow(dead_code)] // Kept: S may want the Run bolt back.
 /// A bolt across `rect`. `t` is 1 at the click and 0 when the strike is over.
 /// The line draws on in the first part of the flash, then fades.
 pub fn paint_bolt(painter: &egui::Painter, rect: Rect, t: f32) {
@@ -224,6 +225,7 @@ pub fn paint_bolt(painter: &egui::Painter, rect: Rect, t: f32) {
     }
 }
 
+#[allow(dead_code)] // Kept: S may want the Run bolt back.
 fn bolt_points(rect: Rect) -> Vec<Pos2> {
     let y = rect.center().y;
     let left = rect.left() + 6.0;
@@ -238,6 +240,7 @@ fn bolt_points(rect: Rect) -> Vec<Pos2> {
         .collect()
 }
 
+#[allow(dead_code)] // Kept: S may want the Run bolt back.
 fn reveal_points(points: &[Pos2], reveal: f32) -> Vec<Pos2> {
     if points.len() < 2 || reveal <= 0.0 {
         return Vec::new();
