@@ -715,7 +715,7 @@ impl DuckSession {
         // DuckDB splits a JSON array across lines once it has more than one
         // row. Several statements produce several arrays; the last one is
         // the result. The marker statement is a single row, so it stays one line.
-        let mut pending = String::new();
+        let mut pending = JsonStream::default();
         let mut last_json: Option<String> = None;
         loop {
             if job_cancelled() {
@@ -728,15 +728,17 @@ impl DuckSession {
                         self.startup_stderr = None;
                         break;
                     }
-                    if pending.is_empty() {
+                    let piece = if pending.is_empty() {
                         let Some(payload) = bracket_payload(&line) else {
                             continue;
                         };
-                        pending.push_str(payload);
+                        payload
                     } else {
-                        pending.push_str(line.trim());
+                        line.trim()
+                    };
+                    if let Some(value) = pending.push(piece) {
+                        last_json = Some(value);
                     }
-                    take_complete_json(&mut pending, &mut last_json);
                 }
                 Ok(Err(e)) => {
                     return Err(self.died().context(e));
@@ -763,7 +765,7 @@ impl DuckSession {
             return Err(superseded());
         }
         if last_json.is_none() && !pending.is_empty() {
-            last_json = Some(pending);
+            last_json = Some(pending.text);
         }
         if last_json.is_none() {
             let err = self.wait_stderr();
@@ -986,54 +988,75 @@ fn bracket_payload(line: &str) -> Option<&str> {
     })
 }
 
-/// Move every complete JSON value out of `buf`. The last one is kept.
-fn take_complete_json(buf: &mut String, last: &mut Option<String>) {
-    loop {
-        let Some(end) = json_value_end(buf) else {
-            return;
-        };
-        let rest = buf.split_off(end);
-        let value = std::mem::take(buf);
-        *buf = rest.trim_start().to_string();
-        if !value.trim().is_empty() {
-            *last = Some(value);
-        }
-    }
+/// JSON values read from text that arrives in pieces.
+///
+/// DuckDB sends one line per row. The scan position and state are kept between
+/// pieces, so each byte is looked at once however many rows a result has.
+#[derive(Default)]
+struct JsonStream {
+    /// Text after the last complete value.
+    text: String,
+    scanned: usize,
+    depth: i32,
+    in_str: bool,
+    escape: bool,
+    started: bool,
 }
 
-/// Byte index just past the first complete JSON object or array, if `s` has one.
-fn json_value_end(s: &str) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escape = false;
-    let mut started = false;
-    for (i, c) in s.char_indices() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => in_str = true,
-            '[' | '{' => {
-                depth += 1;
-                started = true;
-            }
-            ']' | '}' => {
-                depth -= 1;
-                if started && depth == 0 {
-                    return Some(i + c.len_utf8());
-                }
-            }
-            _ => {}
-        }
+impl JsonStream {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
     }
-    None
+
+    /// Add `piece`. Returns the last array or object it completes, if any.
+    fn push(&mut self, piece: &str) -> Option<String> {
+        self.text.push_str(piece);
+        let mut last = None;
+        while let Some(end) = self.value_end() {
+            let rest = self.text[end..].trim_start().to_string();
+            self.text.truncate(end);
+            last = Some(std::mem::take(&mut self.text));
+            *self = Self {
+                text: rest,
+                ..Self::default()
+            };
+        }
+        last
+    }
+
+    /// Byte index just past the first complete array or object, if there is one.
+    /// Otherwise the next call goes on from the end of the text.
+    fn value_end(&mut self) -> Option<usize> {
+        // Every byte matched here is ASCII, so none is part of a longer character.
+        for (i, b) in self.text.bytes().enumerate().skip(self.scanned) {
+            if self.in_str {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_str = true,
+                b'[' | b'{' => {
+                    self.depth += 1;
+                    self.started = true;
+                }
+                b']' | b'}' => {
+                    self.depth -= 1;
+                    if self.started && self.depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.scanned = self.text.len();
+        None
+    }
 }
 
 fn is_marker_line(line: &str, token: &str) -> bool {
@@ -1298,23 +1321,69 @@ mod tests {
 
     #[test]
     fn json_chunks_keep_the_last_complete_value() {
-        let mut buf = String::new();
-        let mut last = None;
-        buf.push_str("[{\"a\":1}]");
-        take_complete_json(&mut buf, &mut last);
-        buf.push_str("[{\"b\":2}]");
-        take_complete_json(&mut buf, &mut last);
-        assert_eq!(last.as_deref(), Some("[{\"b\":2}]"));
-        assert!(buf.is_empty());
+        let mut stream = JsonStream::default();
+        assert_eq!(stream.push("[{\"a\":1}]").as_deref(), Some("[{\"a\":1}]"));
+        assert_eq!(stream.push("[{\"b\":2}]").as_deref(), Some("[{\"b\":2}]"));
+        assert!(stream.is_empty());
+        let both = stream.push("[{\"a\":1}] [{\"b\":2}]");
+        assert_eq!(both.as_deref(), Some("[{\"b\":2}]"));
+        assert!(stream.is_empty());
 
-        let mut buf = "[{\"column_name\":\"id\",\"column_type\":\"BIGINT\"},".to_string();
-        let mut last = None;
-        take_complete_json(&mut buf, &mut last);
-        assert!(last.is_none());
-        buf.push_str("{\"column_name\":\"revenue\",\"column_type\":\"VARCHAR\"}]");
-        take_complete_json(&mut buf, &mut last);
-        assert!(last.unwrap().contains("revenue"));
-        assert!(buf.is_empty());
+        let head = "[{\"column_name\":\"id\",\"column_type\":\"BIGINT\"},";
+        let tail = "{\"column_name\":\"revenue\",\"column_type\":\"VARCHAR\"}]";
+        assert_eq!(stream.push(head), None);
+        assert_eq!(stream.push(tail), Some(format!("{head}{tail}")));
+        assert!(stream.is_empty());
+    }
+
+    #[test]
+    fn a_json_value_can_be_split_anywhere() {
+        // Brackets, quotes and backslashes inside strings must not end the value,
+        // even when the split falls between a backslash and what it escapes.
+        let first = r#"[{"a":"]}\\"},{"b":"\"[é{","c":[1,{"d":null}]}]"#;
+        let second = r#"[{"x":"日本"}]"#;
+        let text = format!("{first}{second}");
+        for (i, _) in text.char_indices() {
+            let mut stream = JsonStream::default();
+            let mut seen = Vec::new();
+            for piece in [&text[..i], &text[i..]] {
+                seen.extend(stream.push(piece));
+            }
+            assert_eq!(
+                seen.last().map(String::as_str),
+                Some(second),
+                "split at {i}"
+            );
+            if i >= first.len() {
+                assert_eq!(seen[0], first, "split at {i}");
+            }
+            assert!(stream.is_empty(), "split at {i}");
+        }
+        let mut stream = JsonStream::default();
+        let mut seen = Vec::new();
+        for c in text.chars() {
+            seen.extend(stream.push(c.encode_utf8(&mut [0; 4])));
+        }
+        assert_eq!(seen, [first, second]);
+    }
+
+    #[test]
+    fn a_long_result_is_scanned_once() {
+        // One piece per row, as DuckDB sends them. Scanning from the start on
+        // each piece would read about 40 GB here and take minutes.
+        let rows = 50_000;
+        let mut stream = JsonStream::default();
+        for n in 0..rows {
+            let open = if n == 0 { "[" } else { "" };
+            assert_eq!(
+                stream.push(&format!("{open}{{\"id\":{n},\"name\":\"row {n}\"}},")),
+                None
+            );
+            assert_eq!(stream.scanned, stream.text.len());
+        }
+        let whole = stream.push("{\"id\":-1}]").expect("complete");
+        let value = parse_duckdb_json(&whole).expect("valid JSON");
+        assert_eq!(value.as_array().map(Vec::len), Some(rows + 1));
     }
 
     #[test]
@@ -1333,11 +1402,10 @@ mod tests {
 
     #[test]
     fn an_unclosed_empty_result_reads_as_no_rows() {
-        let mut buf = bracket_payload("\u{1b}[00m[{]\n").unwrap().to_string();
-        let mut last = None;
-        take_complete_json(&mut buf, &mut last);
-        assert_eq!(last.as_deref(), Some("[]"));
-        assert!(buf.is_empty());
+        let mut stream = JsonStream::default();
+        let value = stream.push(bracket_payload("\u{1b}[00m[{]\n").unwrap());
+        assert_eq!(value.as_deref(), Some("[]"));
+        assert!(stream.is_empty());
     }
 
     #[test]
