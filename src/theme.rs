@@ -72,3 +72,50 @@ pub fn panel_frame() -> egui::Frame {
 pub fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).strong().color(ACCENT).size(13.0));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{self, FontFamily, FontId};
+
+    /// Characters the UI draws itself, outside user data. Icons that the
+    /// default fonts lack are painted instead (see `icons`).
+    const UI_TEXT: &[&str] = &[
+        crate::app::IDLE_HINT_FOR_TEST,
+        "parquet · csv · json · jsonl · xlsx · arrow · sql",
+        "DuckDB v2.0.1 (Cyanoptera) 8d78114e90",
+        "⚠ DuckDB missing • …",
+        "▶  Run SELECT * LIMIT … Clear Σ .sql -> click to load",
+        "× ⬆ ↻ ▣ ☰ € £ ¥ ₹ — é",
+        "copied 3×2 TSV  ·  13 × 100 shown / 3000000 in file ∅",
+    ];
+
+    #[test]
+    fn every_ui_character_has_a_glyph_in_its_font_family() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let proportional = FontId::new(14.0, FontFamily::Proportional);
+        let mono = FontId::new(13.0, FontFamily::Monospace);
+        let mut missing = Vec::new();
+        for text in UI_TEXT {
+            for c in text.chars() {
+                if c.is_whitespace() {
+                    continue;
+                }
+                // ∅ marks an empty cell and is drawn in the monospace grid font.
+                let fonts: &[FontId] = if c == '∅' {
+                    std::slice::from_ref(&mono)
+                } else {
+                    &[proportional.clone(), mono.clone()]
+                };
+                for font in fonts {
+                    if !ctx.fonts(|f| f.has_glyph(font, c)) {
+                        missing.push(format!("{c:?} U+{:04X} in {:?}", c as u32, font.family));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "missing glyphs: {missing:#?}");
+    }
+}
