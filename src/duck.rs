@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
@@ -15,7 +16,8 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
 
 /// One grid value. Null stays distinct from an empty string.
 #[derive(Debug, Clone, PartialEq)]
@@ -290,7 +292,125 @@ const NONFINITE_NEG_INF: &str = "\u{1}-Infinity";
 /// They become numbers in the grid. A JSON string `"NaN"` is left as text.
 fn parse_duckdb_json(text: &str) -> Result<Value> {
     let normalized = normalize_nonfinite_json(text);
-    serde_json::from_str(normalized.as_ref()).with_context(|| format!("parse duckdb JSON:\n{text}"))
+    // Not `from_str::<Value>`: that drops all but one of the columns that share a name.
+    let mut de = serde_json::Deserializer::from_str(normalized.as_ref());
+    de.deserialize_any(ResultSet)
+        .and_then(|value| de.end().map(|()| value))
+        .with_context(|| format!("parse duckdb JSON:\n{text}"))
+}
+
+/// Reads an array of rows. A plain [`Value`] would drop columns, because
+/// `SELECT a.id, b.id` arrives as `{"id":1,"id":null}` and a map keeps one `id`.
+struct ResultSet;
+
+impl<'de> Visitor<'de> for ResultSet {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON array of rows")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut rows = Vec::new();
+        let Some((columns, first)) = seq.next_element_seed(FirstRow)? else {
+            return Ok(Value::Array(rows));
+        };
+        rows.push(first);
+        while let Some(row) = seq.next_element_seed(NextRow(&columns))? {
+            rows.push(row);
+        }
+        Ok(Value::Array(rows))
+    }
+}
+
+/// The first row, and the column names the other rows reuse.
+struct FirstRow;
+
+impl<'de> DeserializeSeed<'de> for FirstRow {
+    type Value = (Vec<String>, Value);
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FirstRow {
+    type Value = (Vec<String>, Value);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a row object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut columns = Vec::new();
+        let mut cells = Vec::new();
+        while let Some((name, cell)) = map.next_entry::<String, Value>()? {
+            columns.push(name);
+            cells.push(cell);
+        }
+        let columns = unique_columns(columns);
+        let row = columns.iter().cloned().zip(cells).collect();
+        Ok((columns, Value::Object(row)))
+    }
+}
+
+/// A later row. DuckDB writes every column in the same order in every row, so
+/// a cell belongs to the column at its position.
+struct NextRow<'a>(&'a [String]);
+
+impl<'de> DeserializeSeed<'de> for NextRow<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        de.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NextRow<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a row object with {} columns", self.0.len())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut row = Map::with_capacity(self.0.len());
+        for name in self.0 {
+            let Some((IgnoredAny, cell)) = map.next_entry()? else {
+                return Err(serde::de::Error::invalid_length(row.len(), &self));
+            };
+            row.insert(name.clone(), cell);
+        }
+        if map.next_key::<IgnoredAny>()?.is_some() {
+            return Err(serde::de::Error::invalid_length(row.len() + 1, &self));
+        }
+        Ok(Value::Object(row))
+    }
+}
+
+/// Rename repeated columns the way DuckDB does inside a subquery: `id`, `id`
+/// becomes `id`, `id_1`. Names that differ only in ASCII case count as repeats.
+///
+/// Sorting by a header wraps the statement in `SELECT * FROM (…)`, so these are
+/// the names DuckDB will accept there.
+fn unique_columns(mut names: Vec<String>) -> Vec<String> {
+    // Lowercase name to the next suffix to try for it.
+    let mut taken: HashMap<String, usize> = HashMap::with_capacity(names.len());
+    for name in &mut names {
+        let key = name.to_ascii_lowercase();
+        let Some(&next) = taken.get(&key) else {
+            taken.insert(key, 1);
+            continue;
+        };
+        let mut suffix = next;
+        while taken.contains_key(&format!("{key}_{suffix}")) {
+            suffix += 1;
+        }
+        taken.insert(format!("{key}_{suffix}"), 1);
+        taken.insert(key, suffix + 1);
+        *name = format!("{name}_{suffix}");
+    }
+    names
 }
 
 fn normalize_nonfinite_json(text: &str) -> Cow<'_, str> {
@@ -1017,7 +1137,7 @@ fn columns_from_describe_json(stdout: &str) -> (Vec<String>, Vec<String>) {
         };
         types.push(ty);
     }
-    (cols, types)
+    (unique_columns(cols), types)
 }
 
 fn run_duckdb(mut cmd: Command, context: String) -> Result<Output> {
@@ -1495,6 +1615,83 @@ mod tests {
             "a type {}",
             r.types[1]
         );
+    }
+
+    #[test]
+    fn columns_that_share_a_name_keep_their_own_values() {
+        let line = r#"[{"id":1,"name":"a","id":null},{"id":2,"name":"b","id":7}]"#;
+        let val = parse_duckdb_json(line).expect("repeated keys");
+        let (columns, rows) = columns_and_rows(val.as_array().unwrap()).unwrap();
+        assert_eq!(columns, ["id", "name", "id_1"]);
+        assert_eq!(rows[0][0], Cell::Number("1".into()));
+        assert_eq!(rows[0][2], Cell::Null);
+        assert_eq!(rows[1][0], Cell::Number("2".into()));
+        assert_eq!(rows[1][2], Cell::Number("7".into()));
+
+        // An empty result takes its names from DESCRIBE instead.
+        let line = r#"[{"column_name":"id","column_type":"INTEGER"},{"column_name":"id","column_type":"BIGINT"}]"#;
+        let (columns, types) = columns_from_describe_json(line);
+        assert_eq!(columns, ["id", "id_1"]);
+        assert_eq!(types, ["INTEGER", "BIGINT"]);
+    }
+
+    #[test]
+    fn a_row_with_other_columns_is_an_error_not_a_shifted_row() {
+        assert!(parse_duckdb_json(r#"[{"a":1,"b":2},{"a":1}]"#).is_err());
+        assert!(parse_duckdb_json(r#"[{"a":1},{"a":1,"b":2}]"#).is_err());
+        assert!(parse_duckdb_json(r#"[{"a":1}] x"#).is_err());
+        assert_eq!(parse_duckdb_json("[]").unwrap(), Value::Array(vec![]));
+    }
+
+    #[test]
+    fn repeated_columns_are_named_as_duckdb_names_them() {
+        // Pairs observed from `SELECT * FROM (SELECT 1 AS id, 2 AS id, …)` on
+        // DuckDB 1.4.3, 1.5.6 and 2.0.1.
+        let cases: [(&[&str], &[&str]); 5] = [
+            (&["id", "id", "id", "ID"], &["id", "id_1", "id_2", "ID_3"]),
+            (&["id_1", "id", "id", "id"], &["id_1", "id", "id_2", "id_3"]),
+            (
+                &["id", "id", "id_1", "id_1"],
+                &["id", "id_1", "id_1_1", "id_1_2"],
+            ),
+            (
+                &["id", "id_1", "id", "id_1", "id_1_1"],
+                &["id", "id_1", "id_2", "id_1_1", "id_1_1_1"],
+            ),
+            (&["É", "é"], &["É", "é"]),
+        ];
+        for (given, expected) in cases {
+            let given = given.iter().map(|s| s.to_string()).collect();
+            assert_eq!(unique_columns(given), expected);
+        }
+    }
+
+    #[test]
+    fn a_left_join_shows_both_keys_under_names_a_sort_can_use() {
+        if Command::new(duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let join = "SELECT a.id, b.id FROM (VALUES (1), (2)) a(id) \
+                    LEFT JOIN (VALUES (2)) b(id) ON a.id = b.id";
+        let r = query_json(&format!("{join} ORDER BY a.id")).expect("join");
+        assert_eq!(r.columns, ["id", "id_1"]);
+        assert_eq!(r.rows[0], [Cell::Number("1".into()), Cell::Null]);
+        assert_eq!(
+            r.rows[1],
+            [Cell::Number("2".into()), Cell::Number("2".into())]
+        );
+
+        // What clicking the second header runs.
+        let sorted = query_json(&format!(
+            "SELECT * FROM ({join}) ORDER BY \"id_1\" DESC NULLS LAST"
+        ))
+        .expect("sort by the second key");
+        assert_eq!(sorted.columns, r.columns);
+        assert_eq!(sorted.rows[0], r.rows[1]);
     }
 
     #[test]
