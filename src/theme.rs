@@ -63,6 +63,8 @@ pub struct Palette {
     pub accent: Color32,
     pub accent_dim: Color32,
     /// Text drawn on top of `accent`.
+    #[allow(dead_code)]
+    // Palette field kept for the theme and motion branches stacked on this one.
     pub on_accent: Color32,
     pub ok: Color32,
     pub err: Color32,
@@ -72,8 +74,14 @@ pub struct Palette {
     pub sql_string: Color32,
     pub sql_number: Color32,
     /// Cell tooltip.
+    #[allow(dead_code)]
+    // Palette field kept for the theme and motion branches stacked on this one.
     pub tip_bg: Color32,
+    #[allow(dead_code)]
+    // Palette field kept for the theme and motion branches stacked on this one.
     pub tip_text: Color32,
+    #[allow(dead_code)]
+    // Palette field kept for the theme and motion branches stacked on this one.
     pub tip_hint: Color32,
 }
 
@@ -157,6 +165,7 @@ pub fn init() {
     let _ = PALETTE.set(palette);
 }
 
+#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn look() -> Look {
     palette().look
 }
@@ -170,6 +179,7 @@ pub fn bg_panel() -> Color32 {
 pub fn bg_raised() -> Color32 {
     palette().raised
 }
+#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn hover() -> Color32 {
     palette().hover
 }
@@ -182,6 +192,7 @@ pub fn border() -> Color32 {
 pub fn header_bg() -> Color32 {
     palette().header_bg
 }
+#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn stripe() -> Color32 {
     palette().stripe
 }
@@ -200,6 +211,7 @@ pub fn accent() -> Color32 {
 pub fn accent_dim() -> Color32 {
     palette().accent_dim
 }
+#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn on_accent() -> Color32 {
     palette().on_accent
 }
@@ -221,12 +233,15 @@ pub fn sql_string() -> Color32 {
 pub fn sql_number() -> Color32 {
     palette().sql_number
 }
+#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn tip_bg() -> Color32 {
     palette().tip_bg
 }
+#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn tip_text() -> Color32 {
     palette().tip_text
 }
+#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn tip_hint() -> Color32 {
     palette().tip_hint
 }
@@ -360,6 +375,7 @@ pub fn panel_frame() -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(12, 10))
 }
 
+#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn hairline() -> Stroke {
     Stroke::new(1.0_f32, border())
 }
