@@ -1381,7 +1381,9 @@ mod tests {
             );
             assert_eq!(stream.scanned, stream.text.len());
         }
-        let whole = stream.push("{\"id\":-1}]").expect("complete");
+        let whole = stream
+            .push("{\"id\":-1,\"name\":\"end\"}]")
+            .expect("complete");
         let value = parse_duckdb_json(&whole).expect("valid JSON");
         assert_eq!(value.as_array().map(Vec::len), Some(rows + 1));
     }
