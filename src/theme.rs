@@ -21,8 +21,11 @@ pub enum Look {
     Character,
 }
 
+/// Theme for a first launch, and for a saved value that can't be read.
+pub const DEFAULT_LOOK: Look = Look::Character;
+
 /// Every theme, in menu order. Adding a theme is one entry here.
-pub const THEMES: [Look; 3] = [Look::QuietDark, Look::Light, Look::Character];
+pub const THEMES: [Look; 3] = [Look::Character, Look::QuietDark, Look::Light];
 
 impl Look {
     /// Stable id written to storage.
@@ -44,10 +47,10 @@ impl Look {
     }
 
     /// Read a saved or override value. Missing, unreadable, or unknown values
-    /// give the default, Quiet dark.
+    /// give [`DEFAULT_LOOK`].
     pub fn from_saved(value: Option<&str>) -> Self {
         let Some(v) = value else {
-            return Self::QuietDark;
+            return DEFAULT_LOOK;
         };
         let v = v.trim().to_ascii_lowercase();
         THEMES
@@ -60,7 +63,7 @@ impl Look {
                 "c" => Some(Self::Character),
                 _ => None,
             })
-            .unwrap_or(Self::QuietDark)
+            .unwrap_or(DEFAULT_LOOK)
     }
 
     pub fn palette(self) -> Palette {
@@ -205,7 +208,7 @@ pub const CHARACTER: Palette = Palette {
     tip_hint: rgb(222, 190, 130),
 };
 
-static PALETTE: RwLock<Palette> = RwLock::new(QUIET_DARK);
+static PALETTE: RwLock<Palette> = RwLock::new(CHARACTER);
 
 /// The active palette.
 pub fn palette() -> Palette {
@@ -461,19 +464,19 @@ mod tests {
     }
 
     #[test]
-    fn saved_theme_parses_and_falls_back_to_quiet_dark() {
-        assert_eq!(Look::from_saved(None), Look::QuietDark);
+    fn saved_theme_parses_and_falls_back_to_ink() {
+        assert_eq!(Look::from_saved(None), Look::Character);
         assert_eq!(Look::from_saved(Some("quiet-dark")), Look::QuietDark);
         assert_eq!(Look::from_saved(Some(" Light ")), Look::Light);
         assert_eq!(Look::from_saved(Some("ink")), Look::Character);
-        assert_eq!(Look::from_saved(Some("nope")), Look::QuietDark);
-        assert_eq!(Look::from_saved(Some("")), Look::QuietDark);
-        assert_eq!(Look::from_saved(Some("\u{fffd}??")), Look::QuietDark);
+        assert_eq!(Look::from_saved(Some("nope")), Look::Character);
+        assert_eq!(Look::from_saved(Some("")), Look::Character);
+        assert_eq!(Look::from_saved(Some("\u{fffd}??")), Look::Character);
         for look in THEMES {
             assert_eq!(Look::from_saved(Some(look.id())), look);
             assert_eq!(look.palette().look, look);
         }
-        assert_eq!(THEMES.map(Look::name), ["Quiet dark", "Light", "Ink"]);
+        assert_eq!(THEMES.map(Look::name), ["Ink", "Quiet dark", "Light"]);
     }
 
     #[test]
@@ -485,6 +488,8 @@ mod tests {
         assert_eq!(text(), CHARACTER.text);
         set_look(Look::QuietDark);
         assert_eq!(look(), Look::QuietDark);
+        set_look(DEFAULT_LOOK);
+        assert_eq!(palette().look, DEFAULT_LOOK);
     }
 
     #[test]
