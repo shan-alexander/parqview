@@ -15,7 +15,8 @@ use crate::motion;
 use crate::theme;
 use crate::tree::{FolderTree, TreeAction};
 
-const IDLE_HINT: &str = "Open a folder · parquet · csv · json · jsonl · xlsx · arrow · sql";
+pub(crate) const IDLE_HINT_FOR_TEST: &str =
+    "Open a folder · parquet · csv · json · jsonl · xlsx · arrow · sql";
 const PREF_ROOT: &str = "parqview.tree_root";
 const PREF_LIMIT: &str = "parqview.preview_limit";
 const PREF_SCHEMA: &str = "parqview.show_schema";
@@ -854,7 +855,7 @@ impl eframe::App for ParqApp {
                         );
                         if let Some(ver) = &self.duckdb_version {
                             ui.label(
-                                egui::RichText::new(format!("🦆 {ver}"))
+                                egui::RichText::new(format!("DuckDB {ver}"))
                                     .small()
                                     .color(theme::OK),
                             )
@@ -891,7 +892,7 @@ impl eframe::App for ParqApp {
                 let bolt = motion::zap(ui.ctx(), motion_on, &mut self.run_at);
                 ui.horizontal(|ui| match &self.screen {
                     Screen::Idle => {
-                        ui.colored_label(theme::TEXT_MUTED, IDLE_HINT);
+                        ui.colored_label(theme::TEXT_MUTED, IDLE_HINT_FOR_TEST);
                     }
                     Screen::Loading { label } => {
                         let color = motion::tint(theme::ACCENT, bolt);
@@ -899,7 +900,15 @@ impl eframe::App for ParqApp {
                         ui.colored_label(color, label);
                     }
                     Screen::Ready { status } => {
-                        ui.colored_label(motion::tint(theme::OK, bolt), status);
+                        let color = motion::tint(theme::OK, bolt);
+                        let (marked, rest) = crate::icons::split_status_mark(status);
+                        if marked {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
+                            crate::icons::paint_check(ui.painter(), rect.center(), 9.0, color);
+                            ui.add_space(-2.0);
+                        }
+                        ui.colored_label(color, rest);
                     }
                     Screen::Failed { .. } => {
                         ui.colored_label(motion::tint(theme::ERR, bolt), "failed");
@@ -1081,7 +1090,7 @@ impl eframe::App for ParqApp {
                         .color(theme::TEXT_MUTED),
                 );
                 ui.label(
-                    egui::RichText::new("Σ .sql → click to load")
+                    egui::RichText::new("Σ .sql -> click to load")
                         .small()
                         .color(theme::TEXT_MUTED),
                 );
@@ -1759,7 +1768,7 @@ fn sort_mark(keys: &[SortKey], column: &str) -> String {
     let Some(index) = keys.iter().position(|k| k.column == column) else {
         return String::new();
     };
-    let arrow = if keys[index].descending { "▼" } else { "▲" };
+    let arrow = if keys[index].descending { "v" } else { "^" };
     if keys.len() == 1 {
         format!(" {arrow}")
     } else {
@@ -2988,7 +2997,7 @@ mod tests {
 
         let desc = next_sort(&[revenue.clone()], "revenue", true);
         assert_eq!(desc, vec![key("revenue", true)]);
-        assert_eq!(sort_mark(&desc, "revenue"), " ▼");
+        assert_eq!(sort_mark(&desc, "revenue"), " v");
         assert_eq!(sort_hover(&[], "revenue"), "Click to sort");
         assert_eq!(sort_hover(&desc, "revenue"), "Click reverses the sort");
         assert_eq!(
@@ -2998,8 +3007,8 @@ mod tests {
 
         let both = next_sort(&desc, "region", true);
         assert_eq!(both, vec![key("revenue", true), key("region", false)]);
-        assert_eq!(sort_mark(&both, "revenue"), " ▼1");
-        assert_eq!(sort_mark(&both, "region"), " ▲2");
+        assert_eq!(sort_mark(&both, "revenue"), " v1");
+        assert_eq!(sort_mark(&both, "region"), " ^2");
         assert_eq!(
             sort_hover(&both, "revenue"),
             "Click sorts by this column only · Shift-click reverses it and keeps the secondary sort"
