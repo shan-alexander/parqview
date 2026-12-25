@@ -62,13 +62,13 @@ Open **View** in the top bar and pick a theme under **Theme**:
 
 | Theme | Look |
 | --- | --- |
-| Quiet dark (default) | Neutral charcoal, with one blue accent for selection and Run |
+| Ink (default) | Deep blue-black with warm ivory text and one brass accent |
+| Quiet dark | Neutral charcoal, with one blue accent for selection and Run |
 | Light | Warm off-white with dark text, for long reading |
-| Ink | Deep blue-black with warm ivory text and one brass accent |
 
-The theme changes at once, without a restart, and is saved as soon as you pick it, so it is remembered between launches even if the app is killed. A missing or unknown saved theme falls back to Quiet dark.
+The theme changes at once, without a restart, and is saved as soon as you pick it, so it is remembered between launches even if the app is killed. A missing or unknown saved theme falls back to Ink.
 
-For screenshots and tests, `PARQVIEW_THEME` overrides the saved theme for one launch. Use `quiet-dark`, `light`, or `ink`.
+For screenshots and tests, `PARQVIEW_THEME` overrides the saved theme for one launch. Use `ink`, `quiet-dark`, or `light`.
 
 ## Why this exists
 

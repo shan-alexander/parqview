@@ -165,9 +165,9 @@ impl Default for ParqApp {
             last_ok: String::new(),
             show_schema: true,
             motion: true,
-            look: theme::Look::QuietDark,
+            look: theme::DEFAULT_LOOK,
             theme_dirty: false,
-            saved_look: theme::Look::QuietDark,
+            saved_look: theme::DEFAULT_LOOK,
             theme_save_now: false,
             run_at: None,
             name_flash: None,
@@ -3461,16 +3461,16 @@ mod tests {
         assert!(!column_right_aligned(&r, 0, Some("VARCHAR")));
     }
     #[test]
-    fn theme_is_saved_loaded_and_falls_back_to_quiet_dark() {
+    fn theme_is_saved_loaded_and_falls_back_to_ink() {
         let mut app = ParqApp::default();
-        assert_eq!(app.look, theme::Look::QuietDark);
-        app.look = theme::Look::Character;
-        app.saved_look = theme::Look::Character;
+        assert_eq!(app.look, theme::Look::Character);
+        app.look = theme::Look::Light;
+        app.saved_look = theme::Look::Light;
         let mut store = MemStore(std::collections::HashMap::new());
         app.save_prefs(&mut store);
         let mut restored = ParqApp::default();
         restored.load_prefs(&store);
-        assert_eq!(restored.look, theme::Look::Character);
+        assert_eq!(restored.look, theme::Look::Light);
 
         for bad in ["", "solarized", "??"] {
             let mut bad_store = MemStore(std::collections::HashMap::new());
@@ -3480,7 +3480,7 @@ mod tests {
                 ..Default::default()
             };
             restored.load_prefs(&bad_store);
-            assert_eq!(restored.look, theme::Look::QuietDark, "{bad:?}");
+            assert_eq!(restored.look, theme::Look::Character, "{bad:?}");
         }
         // A launch override changes the display but not what gets saved.
         let overridden = ParqApp {
@@ -3495,6 +3495,6 @@ mod tests {
         let empty = MemStore(std::collections::HashMap::new());
         let mut fresh = ParqApp::default();
         fresh.load_prefs(&empty);
-        assert_eq!(fresh.look, theme::Look::QuietDark);
+        assert_eq!(fresh.look, theme::Look::Character);
     }
 }
