@@ -18,7 +18,7 @@ The window is egui. DuckDB stays a separate `duckdb` process. There is no bundle
 
 ## Requirements
 
-parqview needs the `duckdb` command on `PATH`. Set `DUCKDB_BIN` if it lives somewhere else. The first `.xlsx` or Arrow file asks DuckDB to install the `excel` or `nanoarrow` extension. That download happens once.
+parqview needs the `duckdb` command on `PATH`. Set `DUCKDB_BIN` if it lives somewhere else. DuckDB 1.5 and 2.0 both work. So does 1.4, except that it sends `NaN` as null and an empty result shows no column names. The first `.xlsx` or Arrow file asks DuckDB to install the `excel` or `nanoarrow` extension. That download happens once.
 
 - **Windows:** install the [DuckDB CLI](https://duckdb.org/install/) and leave `duckdb.exe` on `PATH`.
 - **macOS:** `brew install duckdb`.
