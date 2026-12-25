@@ -25,6 +25,8 @@ const PREF_EDITOR: &str = "parqview.editor_open";
 const PREF_DERIVE: &str = "parqview.derive_columns";
 const PREF_MOTION: &str = "parqview.motion";
 const HISTORY_CAP: usize = 30;
+/// Height of the SQL bar while the editor is collapsed.
+const SQL_BAR_H: f32 = 40.0;
 const HISTORY_MAX_CHARS: usize = 64 * 1024;
 
 /// What the status bar is showing. Data (`result`, `schema`) stays put while loading.
@@ -140,7 +142,7 @@ impl Default for ParqApp {
             focus_sql: false,
             sql_paint: highlight::SqlPaint::default(),
             history: Vec::new(),
-            editor_open: true,
+            editor_open: false,
             screen: Screen::Idle,
             inflight: None,
             runtime: Runtime::spawn(),
@@ -169,6 +171,7 @@ impl ParqApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let mut app = Self::default();
+        theme::init();
         theme::apply_theme(&cc.egui_ctx);
         app.theme_applied = true;
 
@@ -799,6 +802,7 @@ impl eframe::App for ParqApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.theme_applied {
+            theme::init();
             theme::apply_theme(ctx);
             self.theme_applied = true;
         }
@@ -816,37 +820,41 @@ impl eframe::App for ParqApp {
         egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER)),
+                    .fill(theme::bg_panel())
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading(
                         egui::RichText::new("parqview")
-                            .color(theme::ACCENT)
+                            .color(theme::accent())
                             .strong(),
                     );
                     ui.label(
                         egui::RichText::new("parquet · csv · json · jsonl · xlsx · arrow · sql")
                             .small()
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.checkbox(&mut self.show_schema, "schema");
-                        ui.checkbox(&mut self.motion, "motion").on_hover_text(
-                            "Short transitions. Turn off for a still window.",
-                        );
-                        let mut derive_on = self.derive_columns;
-                        if ui
-                            .checkbox(&mut derive_on, "derive")
-                            .on_hover_text(
-                                "Detect currency and numeric strings. Refreshes the open file.",
-                            )
-                            .changed()
-                        {
-                            self.set_derive_columns(derive_on);
-                        }
+                        ui.menu_button("View", |ui| {
+                            ui.set_min_width(180.0);
+                            ui.checkbox(&mut self.show_schema, "Schema panel");
+                            ui.checkbox(&mut self.motion, "Motion").on_hover_text(
+                                "Short transitions. Turn off for a still window.",
+                            );
+                            let mut derive_on = self.derive_columns;
+                            if ui
+                                .checkbox(&mut derive_on, "Derive columns")
+                                .on_hover_text(
+                                    "Detect currency and numeric strings. Refreshes the open file.",
+                                )
+                                .changed()
+                            {
+                                self.set_derive_columns(derive_on);
+                            }
+                        })
+                        .response
+                        .on_hover_text("Schema panel, motion, and derived columns");
                         ui.add(
                             egui::DragValue::new(&mut self.preview_limit)
                                 .range(1..=50_000)
@@ -857,21 +865,21 @@ impl eframe::App for ParqApp {
                             ui.label(
                                 egui::RichText::new(format!("DuckDB {ver}"))
                                     .small()
-                                    .color(theme::OK),
+                                    .color(theme::ok()),
                             )
                             .on_hover_text("DuckDB CLI is available on PATH");
                         } else if self.duckdb_checked {
                             ui.label(
                                 egui::RichText::new("⚠️ DuckDB missing")
                                     .small()
-                                    .color(theme::ERR),
+                                    .color(theme::err()),
                             )
                             .on_hover_text("DuckDB CLI not found on PATH!\nInstall DuckDB:\n• macOS: brew install duckdb\n• Windows: winget install DuckDB.DuckDB\n• Linux: nix-env -iA nixpkgs.duckdb / apt install duckdb");
                         } else {
                             ui.label(
                                 egui::RichText::new("checking duckdb…")
                                     .small()
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         }
                     });
@@ -883,24 +891,23 @@ impl eframe::App for ParqApp {
             .exact_height(28.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 4))
-                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER)),
+                    .fill(theme::bg_panel())
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
                 let motion_on = self.motion;
                 let bolt = motion::zap(ui.ctx(), motion_on, &mut self.run_at);
                 ui.horizontal(|ui| match &self.screen {
                     Screen::Idle => {
-                        ui.colored_label(theme::TEXT_MUTED, IDLE_HINT_FOR_TEST);
+                        ui.colored_label(theme::text_muted(), IDLE_HINT_FOR_TEST);
                     }
                     Screen::Loading { label } => {
-                        let color = motion::tint(theme::ACCENT, bolt);
+                        let color = motion::tint(theme::accent(), bolt);
                         ui.add(egui::Spinner::new().size(12.0).color(color));
                         ui.colored_label(color, label);
                     }
                     Screen::Ready { status } => {
-                        let color = motion::tint(theme::OK, bolt);
+                        let color = motion::tint(theme::ok(), bolt);
                         let (marked, rest) = crate::icons::split_status_mark(status);
                         if marked {
                             let (rect, _) = ui
@@ -911,7 +918,7 @@ impl eframe::App for ParqApp {
                         ui.colored_label(color, rest);
                     }
                     Screen::Failed { .. } => {
-                        ui.colored_label(motion::tint(theme::ERR, bolt), "failed");
+                        ui.colored_label(motion::tint(theme::err(), bolt), "failed");
                     }
                 });
             });
@@ -928,9 +935,9 @@ impl eframe::App for ParqApp {
             .map(|state| state.rect.height())
             .filter(|h| *h > 70.0)
             .unwrap_or(180.0);
-        let panel_h = 56.0 + (open_h - 56.0) * fold;
+        let panel_h = SQL_BAR_H + (open_h - SQL_BAR_H) * fold;
         let sql_frame = egui::Frame::new()
-            .fill(theme::BG)
+            .fill(theme::bg())
             .inner_margin(egui::Margin::same(10));
         let sql_panel = if fold > 0.02 && fold < 0.98 {
             egui::TopBottomPanel::bottom(sql_id.with("slide"))
@@ -944,7 +951,7 @@ impl eframe::App for ParqApp {
                 .frame(sql_frame)
         } else {
             egui::TopBottomPanel::bottom(sql_id.with("collapsed"))
-                .exact_height(56.0)
+                .exact_height(SQL_BAR_H)
                 .frame(sql_frame)
         };
         let mut restore_sql = None;
@@ -962,9 +969,11 @@ impl eframe::App for ParqApp {
                 }
                 let run = ui
                     .add(
-                        egui::Button::new(egui::RichText::new("▶  Run").color(theme::BG).strong())
-                            .fill(theme::ACCENT)
-                            .corner_radius(6),
+                        egui::Button::new(
+                            egui::RichText::new("▶  Run").color(theme::bg()).strong(),
+                        )
+                        .fill(theme::accent())
+                        .corner_radius(6),
                     )
                     .on_hover_text("Ctrl+Enter");
                 if run.clicked()
@@ -1079,7 +1088,7 @@ impl eframe::App for ParqApp {
         // ── Left: folder tree ────────────────────────────────────────────
         egui::SidePanel::left("tree_panel")
             .resizable(true)
-            .default_width(280.0)
+            .default_width(250.0)
             .min_width(180.0)
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
@@ -1087,12 +1096,12 @@ impl eframe::App for ParqApp {
                 ui.label(
                     egui::RichText::new(".parquet  .csv  .json  .jsonl  .sql")
                         .small()
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
                 ui.label(
-                    egui::RichText::new("Σ .sql -> click to load")
+                    egui::RichText::new("Σ .sql → click to load")
                         .small()
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
                 ui.add_space(4.0);
                 let avail = ui.available_height();
@@ -1134,7 +1143,8 @@ impl eframe::App for ParqApp {
                 egui::SidePanel::right(schema_id)
                     .resizable(true)
                     .default_width(240.0)
-                    .min_width(160.0)
+                    .min_width(180.0)
+                    .max_width(420.0)
                     .frame(theme::panel_frame())
             };
             panel.show(ctx, |ui| {
@@ -1148,13 +1158,13 @@ impl eframe::App for ParqApp {
                                 path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
                             )
                             .monospace()
-                            .color(theme::TEXT),
+                            .color(theme::text()),
                         );
                         if let Some(n) = self.total_rows {
                             ui.label(
                                 egui::RichText::new(format!("{n} rows"))
                                     .small()
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         }
                     } else {
@@ -1176,54 +1186,66 @@ impl eframe::App for ParqApp {
                                         let derived_col =
                                             self.derived.iter().find(|d| d.name == col_name);
 
-                                        ui.horizontal(|ui| {
-                                            let tip = if let Some(d) = derived_col {
-                                                let num_badge =
-                                                    if d.is_numeric() { " [num]" } else { "" };
-                                                format!(
-                                                    "Click to insert into the SQL editor\n{}{}\nType: {}\nNote: {}",
-                                                    d.name,
-                                                    num_badge,
-                                                    d.data_type_label(),
-                                                    d.note
-                                                )
-                                            } else {
-                                                "Click to insert into the SQL editor".to_string()
-                                            };
-                                            let response = ui
-                                                .add(
+                                        let type_str: &str = if let Some(d) = derived_col {
+                                            d.data_type_label()
+                                        } else {
+                                            col_type
+                                        };
+                                        let tip = if let Some(d) = derived_col {
+                                            let num_badge =
+                                                if d.is_numeric() { " [num]" } else { "" };
+                                            format!(
+                                                "Click to insert into the SQL editor\n{}{}\nType: {}\nNote: {}",
+                                                d.name,
+                                                num_badge,
+                                                d.data_type_label(),
+                                                d.note
+                                            )
+                                        } else {
+                                            format!(
+                                                "{col_name}\n{type_str}\n\nClick to insert into the SQL editor"
+                                            )
+                                        };
+                                        let row_w = ui.available_width();
+                                        let response = ui
+                                            .horizontal(|ui| {
+                                                ui.set_max_width(row_w);
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                let name = ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(col_name)
-                                                            .strong()
-                                                            .color(theme::TEXT),
+                                                            .color(theme::text()),
                                                     )
+                                                    .truncate()
                                                     .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_text(tip);
-                                            if response.clicked() {
-                                                insert_name = Some(col_name.to_string());
-                                            }
-
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let type_str = if let Some(d) = derived_col {
-                                                        d.data_type_label()
-                                                    } else {
-                                                        col_type
-                                                    };
-                                                    let type_text = egui::RichText::new(type_str)
-                                                        .small()
-                                                        .monospace()
-                                                        .color(if derived_col.is_some() {
-                                                            theme::ACCENT
-                                                        } else {
-                                                            theme::ACCENT_DIM
-                                                        });
-                                                    ui.label(type_text);
-                                                },
-                                            );
-                                        });
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(type_str)
+                                                                    .monospace()
+                                                                    .size(theme::SIZE_SMALL)
+                                                                    .color(if derived_col.is_some() {
+                                                                        theme::accent()
+                                                                    } else {
+                                                                        theme::text_muted()
+                                                                    }),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                    },
+                                                );
+                                                name
+                                            })
+                                            .inner
+                                            .on_hover_text(tip);
+                                        if response.clicked() {
+                                            insert_name = Some(col_name.to_string());
+                                        }
                                         ui.add_space(2.0);
                                     }
                                 }
@@ -1247,7 +1269,7 @@ impl eframe::App for ParqApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::bg())
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
@@ -1271,7 +1293,7 @@ impl eframe::App for ParqApp {
                                 ui.label(
                                     egui::RichText::new(hint_str)
                                         .small()
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 )
                                 .on_hover_text(format!("Executed SQL:\n{}", r.sql));
                             }
@@ -1283,7 +1305,7 @@ impl eframe::App for ParqApp {
                                 ui.label(
                                     egui::RichText::new(hint_str)
                                         .small()
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 )
                                 .on_hover_text(self.profile_summary.clone());
                             }
@@ -1382,38 +1404,38 @@ impl eframe::App for ParqApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(40.0);
                         if let Screen::Loading { label } = &self.screen {
-                            ui.add(egui::Spinner::new().size(28.0).color(theme::ACCENT));
+                            ui.add(egui::Spinner::new().size(28.0).color(theme::accent()));
                             ui.add_space(8.0);
                             ui.label(
                                 egui::RichText::new(label)
                                     .size(16.0)
-                                    .color(theme::ACCENT),
+                                    .color(theme::accent()),
                             );
                         } else if tab == GridTab::Profile {
                             ui.label(
                                 egui::RichText::new("No profile yet")
                                     .size(16.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                             ui.label(
                                 egui::RichText::new(
                                     "Describe table profiles the open file. The data grid stays on the Data tab.",
                                 )
                                 .small()
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                             );
                         } else {
                             ui.label(
                                 egui::RichText::new("No results yet")
                                     .size(16.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                             ui.label(
                                 egui::RichText::new(
                                     "Pick a data file, or write SQL and Run · Describe table fills the Profile tab",
                                 )
                                 .small()
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                             );
                         }
                     });
@@ -1426,8 +1448,15 @@ impl eframe::App for ParqApp {
                 }
 
                 let text_height = egui::TextStyle::Body.resolve(ui.style()).size + 6.0;
+                let schema_types = schema_type_map(self.schema.as_ref());
                 let numeric: Vec<bool> = (0..result.columns.len())
-                    .map(|i| result.column_is_numeric(i))
+                    .map(|i| {
+                        column_right_aligned(
+                            result,
+                            i,
+                            schema_types.get(result.columns[i].as_str()).copied(),
+                        )
+                    })
                     .collect();
                 let cols = &result.columns;
                 let rows = &result.rows;
@@ -1437,9 +1466,11 @@ impl eframe::App for ParqApp {
                     0.0
                 };
                 let avail_h = (ui.available_height() - drawer_h).max(80.0);
-                let col_w = 140.0_f32;
                 let index_w = 52.0_f32;
-                let table_w = index_w + (cols.len() as f32) * col_w;
+                let col_widths = column_widths(ui, result, tab == GridTab::Data);
+                let table_w = index_w
+                    + col_widths.iter().sum::<f32>()
+                    + 14.0 * cols.len() as f32;
                 let sortable = tab == GridTab::Data;
                 let scroll_id = if sortable {
                     "results_hscroll"
@@ -1453,52 +1484,86 @@ impl eframe::App for ParqApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_min_width(table_w.max(ui.available_width()));
-                        TableBuilder::new(ui)
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        let table = TableBuilder::new(ui)
                             .striped(true)
                             .resizable(true)
                             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                             .column(Column::exact(index_w).resizable(false))
                             .columns(
-                                Column::initial(col_w)
-                                    .at_least(80.0)
+                                Column::initial(COL_MIN)
+                                    .at_least(48.0)
                                     .clip(true)
                                     .resizable(true),
-                                cols.len(),
-                            )
+                                0,
+                            );
+                        let mut table = table;
+                        for w in col_widths.iter() {
+                            table = table.column(
+                                Column::initial(*w).at_least(48.0).clip(true).resizable(true),
+                            );
+                        }
+                        table
                             .vscroll(true)
                             .min_scrolled_height(avail_h - 8.0)
                             .max_scroll_height(avail_h - 8.0)
-                            .header(22.0, |mut header| {
+                            .header(28.0, |mut header| {
                                 header.col(|ui| {
+                                    let r = ui.max_rect();
+                                    let full = egui::Rect::from_x_y_ranges(
+                                        ui.clip_rect().x_range(),
+                                        r.y_range(),
+                                    );
+                                    ui.painter().rect_filled(full, 0.0, theme::header_bg());
+
                                     ui.label(
                                         egui::RichText::new("#")
-                                            .small()
-                                            .color(theme::TEXT_MUTED),
+                                            .family(theme::semibold())
+                                            .color(theme::text_muted()),
                                     )
                                     .on_hover_text("Row in this result");
                                 });
-                                for c in cols {
+                                for (ci, c) in cols.iter().enumerate() {
                                     header.col(|ui| {
+                                                                                let right = numeric[ci];
                                         if !sortable {
+                                            if right {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(c.as_str())
+                                                                .family(theme::semibold())
+                                                                .color(theme::header()),
+                                                        );
+                                                    },
+                                                );
+                                                return;
+                                            }
                                             ui.label(
                                                 egui::RichText::new(c.as_str())
-                                                    .strong()
-                                                    .small()
-                                                    .color(theme::ACCENT),
+                                                    .family(theme::semibold())
+                                                    .color(theme::header()),
                                             );
                                             return;
                                         }
                                         let label = format!("{c}{}", sort_mark(&self.sort, c));
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(label)
-                                                        .strong()
-                                                        .small()
-                                                        .color(theme::ACCENT),
-                                                )
-                                                .frame(false),
+                                        let button = egui::Button::new(
+                                            egui::RichText::new(label)
+                                                .family(theme::semibold())
+                                                .color(theme::header()),
+                                        )
+                                        .frame(false);
+                                        let response = if right {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| ui.add(button),
                                             )
+                                            .inner
+                                        } else {
+                                            ui.add(button)
+                                        };
+                                        if response
                                             .on_hover_text(sort_hover(&self.sort, c))
                                             .clicked()
                                         {
@@ -1512,21 +1577,21 @@ impl eframe::App for ParqApp {
                                 body.rows(text_height, rows.len(), |mut row| {
                                     let r = row.index();
                                     row.col(|ui| {
-                                        ui.with_layout(
+                                                                                ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.label(
                                                     egui::RichText::new((r + 1).to_string())
                                                         .small()
                                                         .monospace()
-                                                        .color(theme::TEXT_MUTED),
+                                                        .color(theme::text_muted()),
                                                 );
                                             },
                                         );
                                     });
                                     for (col_i, cell) in rows[r].iter().enumerate() {
                                         row.col(|ui| {
-                                            let (display, color) = cell_face(cell);
+                                                                                        let (display, color) = cell_face(cell);
                                             let label = egui::Label::new(
                                                 egui::RichText::new(display)
                                                     .color(color)
@@ -1585,15 +1650,15 @@ impl eframe::App for ParqApp {
                     ui.scope(|ui| {
                         ui.multiply_opacity(inspector_t);
                         egui::Frame::new()
-                            .fill(theme::BG_RAISED)
-                            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                            .fill(theme::bg_raised())
+                            .stroke(egui::Stroke::new(1.0_f32, theme::border()))
                             .inner_margin(egui::Margin::same(8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new(&ins.title)
                                             .strong()
-                                            .color(theme::ACCENT),
+                                            .color(theme::accent()),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -1668,11 +1733,11 @@ fn paint_drop_target(ctx: &egui::Context) {
         egui::Id::new("drop_target"),
     ));
     let rect = ctx.screen_rect();
-    painter.rect_filled(rect, 0.0, theme::ACCENT.gamma_multiply(0.14));
+    painter.rect_filled(rect, 0.0, theme::accent().gamma_multiply(0.14));
     painter.rect_stroke(
         rect.shrink(10.0),
         8.0,
-        egui::Stroke::new(2.0_f32, theme::ACCENT),
+        egui::Stroke::new(2.0_f32, theme::accent()),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -1680,7 +1745,7 @@ fn paint_drop_target(ctx: &egui::Context) {
         egui::Align2::CENTER_CENTER,
         "Drop a file or folder",
         egui::FontId::proportional(22.0),
-        theme::TEXT,
+        theme::text(),
     );
 }
 
@@ -1693,12 +1758,12 @@ fn error_banner_ui(ui: &mut egui::Ui, message: &str, t: f32) -> bool {
     ui.scope(|ui| {
         ui.set_opacity(t);
         egui::Frame::new()
-            .fill(theme::BG_RAISED)
-            .stroke(egui::Stroke::new(1.0_f32, theme::ERR))
+            .fill(theme::bg_raised())
+            .stroke(egui::Stroke::new(1.0_f32, theme::err()))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Error").strong().color(theme::ERR));
+                    ui.label(egui::RichText::new("Error").strong().color(theme::err()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Dismiss").clicked() {
                             dismiss = true;
@@ -1710,7 +1775,11 @@ fn error_banner_ui(ui: &mut egui::Ui, message: &str, t: f32) -> bool {
                     .max_height(96.0 * t)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(message).monospace().color(theme::TEXT));
+                        ui.label(
+                            egui::RichText::new(message)
+                                .monospace()
+                                .color(theme::text()),
+                        );
                     });
             });
     });
@@ -2163,16 +2232,154 @@ fn results_summary(columns: usize, shown: usize, file_rows: Option<u64>) -> Stri
     }
 }
 
+/// Narrowest auto-sized column.
+const COL_MIN: f32 = 56.0;
+/// Widest auto-sized column. Longer values are truncated with a tooltip.
+const COL_MAX: f32 = 420.0;
+/// Rows sampled when sizing columns.
+const COL_SAMPLE_ROWS: usize = 200;
+
+/// Column widths from the header and a sample of the loaded rows.
+/// Computed once per result and cached in egui memory, not per frame.
+fn column_widths(ui: &egui::Ui, result: &QueryResult, sortable: bool) -> std::sync::Arc<Vec<f32>> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    result.columns.hash(&mut hasher);
+    result.rows.len().hash(&mut hasher);
+    result.sql.hash(&mut hasher);
+    sortable.hash(&mut hasher);
+    let key = egui::Id::new("parqview.column_widths").with(hasher.finish());
+    if let Some(hit) = ui
+        .ctx()
+        .data(|d| d.get_temp::<std::sync::Arc<Vec<f32>>>(key))
+    {
+        return hit;
+    }
+    let body_font = egui::TextStyle::Monospace.resolve(ui.style());
+    let head_font = egui::FontId::new(
+        egui::TextStyle::Button.resolve(ui.style()).size,
+        theme::semibold(),
+    );
+    let widths: Vec<f32> = result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let header = ui.fonts(|f| {
+                f.layout_no_wrap(name.clone(), head_font.clone(), theme::header())
+                    .size()
+                    .x
+            }) + if sortable { 18.0 } else { 0.0 };
+            let mut widest = header;
+            for row in result.rows.iter().take(COL_SAMPLE_ROWS) {
+                let Some(cell) = row.get(i) else { continue };
+                let (text, _) = cell_face(cell);
+                let w = ui.fonts(|f| {
+                    f.layout_no_wrap(text, body_font.clone(), theme::text())
+                        .size()
+                        .x
+                });
+                widest = widest.max(w);
+            }
+            (widest + 4.0).clamp(COL_MIN, COL_MAX)
+        })
+        .collect();
+    let widths = std::sync::Arc::new(widths);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(key, std::sync::Arc::clone(&widths)));
+    widths
+}
+
+/// Column name to DuckDB type, from the DESCRIBE of the open file.
+fn schema_type_map(schema: Option<&QueryResult>) -> std::collections::HashMap<&str, &str> {
+    let mut map = std::collections::HashMap::new();
+    if let Some(schema) = schema {
+        for row in &schema.rows {
+            if let (Some(name), Some(ty)) = (
+                row.first().and_then(Cell::as_str),
+                row.get(1).and_then(Cell::as_str),
+            ) {
+                map.insert(name, ty);
+            }
+        }
+    }
+    map
+}
+
+/// True for a DuckDB type whose values are numbers.
+fn is_numeric_type_name(ty: &str) -> bool {
+    let t = ty.trim().to_ascii_uppercase();
+    if t.ends_with(']') || t.starts_with("STRUCT") || t.starts_with("MAP") || t.starts_with("UNION")
+    {
+        return false;
+    }
+    const NAMES: [&str; 15] = [
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+        "FLOAT",
+        "REAL",
+        "DOUBLE",
+        "DECIMAL",
+        "NUMERIC",
+    ];
+    NAMES
+        .iter()
+        .any(|n| t == *n || t.starts_with(&format!("{n}(")))
+}
+
+/// Right-align a grid column.
+///
+/// DuckDB's JSON output quotes DECIMAL values, so they arrive as text and the
+/// inferred type says VARCHAR. When the result column carries the file's column
+/// name, the DESCRIBE type decides instead. Otherwise fall back to the values.
+fn column_right_aligned(result: &QueryResult, index: usize, schema_type: Option<&str>) -> bool {
+    if let Some(ty) = schema_type {
+        return is_numeric_type_name(ty);
+    }
+    if result.column_is_numeric(index) {
+        return true;
+    }
+    // Quoted decimals from a query: every non-null text value is a plain number.
+    let mut saw = false;
+    for row in &result.rows {
+        match row.get(index) {
+            Some(Cell::Text(s)) if is_plain_number(s) => saw = true,
+            Some(Cell::Number(_)) | Some(Cell::Null) | None => {}
+            Some(_) => return false,
+        }
+    }
+    saw
+}
+
+/// Optional sign, digits, one dot, optional exponent. No thousands separators.
+fn is_plain_number(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    s.parse::<f64>().is_ok()
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+}
+
 /// Shown text and color for one grid cell. Hover text is built separately.
 fn cell_face(cell: &Cell) -> (String, egui::Color32) {
     match cell {
-        Cell::Null => ("null".to_string(), theme::TEXT_MUTED),
+        Cell::Null => ("null".to_string(), theme::text_muted()),
         Cell::Bool(b) => {
             let s = if *b { "true" } else { "false" }.to_string();
-            (s, theme::TEXT)
+            (s, theme::text())
         }
-        Cell::Text(s) if s.is_empty() => ("∅".to_string(), theme::TEXT_MUTED),
-        Cell::Text(s) | Cell::Number(s) => (preview_line(s), theme::TEXT),
+        Cell::Text(s) if s.is_empty() => ("∅".to_string(), theme::text_muted()),
+        Cell::Text(s) | Cell::Number(s) => (preview_line(s), theme::text()),
     }
 }
 
@@ -2273,7 +2480,7 @@ fn place_cell_tip(
             let shadow = ui.style().visuals.popup_shadow;
             egui::Frame::new()
                 .fill(egui::Color32::from_rgb(64, 84, 118))
-                .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT))
+                .stroke(egui::Stroke::new(1.0_f32, theme::accent()))
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(8))
                 .shadow(shadow)
@@ -2283,7 +2490,7 @@ fn place_cell_tip(
                             .monospace()
                             .color(egui::Color32::from_rgb(248, 250, 255)),
                     );
-                    ui.label(egui::RichText::new(hint).small().color(theme::BOLT));
+                    ui.label(egui::RichText::new(hint).small().color(theme::bolt()));
                 });
         });
 
@@ -2719,7 +2926,8 @@ mod tests {
         let mut ignored = ParqApp::default();
         ignored.load_prefs(&bad);
         assert!(ignored.history.is_empty());
-        assert!(ignored.editor_open);
+        // The editor starts collapsed; a stored choice still wins.
+        assert!(!ignored.editor_open);
     }
 
     #[test]
@@ -3179,5 +3387,39 @@ mod tests {
         assert!(plan.open_data.is_none());
         assert!(plan.load_sql.is_none());
         assert!(plan.selected.is_none());
+    }
+    #[test]
+    fn numeric_type_names_cover_decimals_but_not_lists_or_text() {
+        for ty in [
+            "DECIMAL(18,4)",
+            "BIGINT",
+            "DOUBLE",
+            "HUGEINT",
+            "UBIGINT",
+            "FLOAT",
+        ] {
+            assert!(is_numeric_type_name(ty), "{ty}");
+        }
+        for ty in [
+            "VARCHAR",
+            "BIGINT[]",
+            "STRUCT(a INTEGER)",
+            "TIMESTAMP",
+            "BOOLEAN",
+            "INTERVAL",
+        ] {
+            assert!(!is_numeric_type_name(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn quoted_decimals_right_align_when_the_schema_says_decimal() {
+        let mut r = tiny_result("price", "0.0100");
+        r.rows = vec![vec![Cell::Text("0.0100".into())], vec![Cell::Null]];
+        r.types = vec!["VARCHAR".into()];
+        assert!(!r.column_is_numeric(0));
+        assert!(column_right_aligned(&r, 0, Some("DECIMAL(18,4)")));
+        assert!(column_right_aligned(&r, 0, None), "plain numeric text");
+        assert!(!column_right_aligned(&r, 0, Some("VARCHAR")));
     }
 }
