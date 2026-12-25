@@ -116,6 +116,8 @@ pub struct ParqApp {
     saved_look: theme::Look,
     /// Set when the user picks a theme, so it is written to disk at once.
     theme_save_now: bool,
+    /// When Copy was clicked, for the brief check mark.
+    copy_flash_at: Option<f64>,
     /// Time of the last Run click. The bolt and the status flash share it.
     run_at: Option<f64>,
     name_flash: Option<NameFlash>,
@@ -169,6 +171,7 @@ impl Default for ParqApp {
             theme_dirty: false,
             saved_look: theme::Look::QuietDark,
             theme_save_now: false,
+            copy_flash_at: None,
             run_at: None,
             name_flash: None,
             tab_at: None,
@@ -994,7 +997,8 @@ impl eframe::App for ParqApp {
         };
         let mut restore_sql = None;
         sql_panel.show(ctx, |ui| {
-            let toolbar = ui.horizontal(|ui| {
+            let mut run_rect = egui::Rect::NOTHING;
+            let _toolbar = ui.horizontal(|ui| {
                 if motion::sql_toggle(ui, self.motion, self.editor_open)
                     .on_hover_text(if self.editor_open {
                         "Hide the editor"
@@ -1005,34 +1009,36 @@ impl eframe::App for ParqApp {
                 {
                     self.editor_open = !self.editor_open;
                 }
-                let run = ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("▶  Run").color(theme::bg()).strong(),
-                        )
-                        .fill(theme::accent())
-                        .corner_radius(6),
-                    )
+                let run = motion::button(ui, self.motion, motion::ButtonKind::Primary, "▶  Run")
                     .on_hover_text("Ctrl+Enter");
+                run_rect = run.rect;
                 if run.clicked()
                     || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
                 {
                     self.run_at = Some(ui.input(|i| i.time));
                     self.run_sql();
                 }
-                if ui
-                    .button("Describe table")
-                    .on_hover_text(
-                        "Grain detection + column profiles (coverage, uniqueness, quantiles)",
-                    )
-                    .clicked()
+                if motion::button(
+                    ui,
+                    self.motion,
+                    motion::ButtonKind::Normal,
+                    "Describe table",
+                )
+                .on_hover_text(
+                    "Grain detection + column profiles (coverage, uniqueness, quantiles)",
+                )
+                .clicked()
                 {
                     self.run_describe();
                 }
-                if ui
-                    .button("SELECT * LIMIT …")
-                    .on_hover_text("Reset SQL for current data file (includes derived cols)")
-                    .clicked()
+                if motion::button(
+                    ui,
+                    self.motion,
+                    motion::ButtonKind::Normal,
+                    "SELECT * LIMIT …",
+                )
+                .on_hover_text("Reset SQL for current data file (includes derived cols)")
+                .clicked()
                 {
                     if let Some(p) = &self.open_path {
                         if FolderTree::is_tabular(p) {
@@ -1043,7 +1049,7 @@ impl eframe::App for ParqApp {
                         }
                     }
                 }
-                if ui.button("Clear").clicked() {
+                if motion::button(ui, self.motion, motion::ButtonKind::Normal, "Clear").clicked() {
                     self.sql.clear();
                     self.sql_cursor = None;
                     self.focus_sql = false;
@@ -1068,7 +1074,8 @@ impl eframe::App for ParqApp {
                 }
             });
             if let Some(t) = motion::zap(ui.ctx(), self.motion, &mut self.run_at) {
-                motion::paint_bolt(ui.painter(), toolbar.response.rect, t);
+                // Soft glow around Run. The bolt (`paint_bolt`) is kept for later.
+                motion::paint_glow(ui.painter(), run_rect, t);
             }
             if fold > 0.12 {
                 ui.scope(|ui| {
@@ -1313,8 +1320,9 @@ impl eframe::App for ParqApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let previous = self.grid_tab;
-                    ui.selectable_value(&mut self.grid_tab, GridTab::Data, "Data");
-                    ui.selectable_value(&mut self.grid_tab, GridTab::Profile, "Profile");
+                    tab_button(ui, &mut self.grid_tab, GridTab::Data, "Data", self.motion);
+                    tab_button(ui, &mut self.grid_tab, GridTab::Profile, "Profile", self.motion);
+                    paint_tab_slide(ui, self.grid_tab, self.motion);
                     if self.grid_tab != previous {
                         self.inspector = None;
                         self.tab_at = Some(ui.input(|i| i.time));
@@ -1353,8 +1361,7 @@ impl eframe::App for ParqApp {
                         GridTab::Data => "Re-preview open file",
                         GridTab::Profile => "Describe the open file again",
                     };
-                    if ui
-                        .small_button("Refresh")
+                    if motion::button(ui, self.motion, motion::ButtonKind::Small, "Refresh")
                         .on_hover_text(refresh_tip)
                         .clicked()
                     {
@@ -1370,19 +1377,29 @@ impl eframe::App for ParqApp {
                         }
                     }
                     if !self.sort.is_empty()
-                        && ui
-                            .small_button("Clear sort")
+                        && motion::button(ui, self.motion, motion::ButtonKind::Small, "Clear sort")
                             .on_hover_text("Remove the header sort and rerun the statement")
                             .clicked()
                     {
                         clear_sort = true;
                     }
-                    if ui
-                        .small_button("Copy")
-                        .on_hover_text("Copy this grid as TSV")
-                        .clicked()
+                    let copy = motion::button(ui, self.motion, motion::ButtonKind::Small, "Copy")
+                        .on_hover_text("Copy this grid as TSV");
+                    if let Some(alpha) =
+                        motion::check_flash(ui.ctx(), self.motion, &mut self.copy_flash_at)
                     {
+                        let c = egui::pos2(copy.rect.right() + 9.0, copy.rect.center().y);
+                        crate::icons::paint_check(
+                            ui.painter(),
+                            c,
+                            10.0,
+                            theme::ok().gamma_multiply(alpha),
+                        );
+                        ui.add_space(14.0);
+                    }
+                    if copy.clicked() {
                         self.copy_results(ctx);
+                        self.copy_flash_at = Some(ui.input(|i| i.time));
                     }
                 });
                 ui.add_space(6.0);
@@ -2268,6 +2285,87 @@ fn results_summary(columns: usize, shown: usize, file_rows: Option<u64>) -> Stri
         Some(total) => format!("{columns} × {shown} shown / {total} in file"),
         None => format!("{columns} × {shown}"),
     }
+}
+
+/// One tab in the Data/Profile switch. The fill is painted by [`paint_tab_slide`].
+fn tab_button(
+    ui: &mut egui::Ui,
+    current: &mut GridTab,
+    tab: GridTab,
+    label: &str,
+    motion_on: bool,
+) {
+    let selected = *current == tab;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let color = if selected {
+        theme::text()
+    } else {
+        theme::text_muted()
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let pad = egui::vec2(10.0, 3.0);
+    let mut size = galley.size() + 2.0 * pad;
+    size.y = size.y.max(ui.spacing().interact_size.y);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    ui.ctx().data_mut(|d| d.insert_temp(tab_rect_id(tab), rect));
+    if resp.hovered() && !selected {
+        let h = motion::hover(ui.ctx(), motion_on, resp.id.with("hover"), true);
+        ui.painter()
+            .rect_filled(rect, 5.0, theme::hover().gamma_multiply(0.6 * h));
+    } else {
+        motion::hover(ui.ctx(), motion_on, resp.id.with("hover"), false);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            5.0,
+            egui::Stroke::new(1.5_f32, theme::accent()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let pos = rect.center() - galley.size() * 0.5;
+    ui.painter().galley(pos, galley, color);
+    if resp.clicked() {
+        *current = tab;
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+fn tab_rect_id(tab: GridTab) -> egui::Id {
+    egui::Id::new("grid_tab_rect").with(tab == GridTab::Profile)
+}
+
+/// Highlight behind the active tab, sliding from the previous one.
+fn paint_tab_slide(ui: &egui::Ui, current: GridTab, motion_on: bool) {
+    let target = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::Rect>(tab_rect_id(current)));
+    let Some(rect) =
+        motion::slide_rect(ui.ctx(), motion_on, egui::Id::new("grid_tab_slide"), target)
+    else {
+        return;
+    };
+    // Painted over the tab fills but the labels were drawn before; redraw label on top.
+    ui.painter().rect_filled(rect, 5.0, theme::bg_selected());
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 2.0),
+            egui::pos2(rect.right() - 8.0, rect.bottom()),
+        ),
+        1.0,
+        theme::accent(),
+    );
+    let label = if current == GridTab::Data {
+        "Data"
+    } else {
+        "Profile"
+    };
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, theme::text());
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, theme::text());
 }
 
 /// Narrowest auto-sized column.
