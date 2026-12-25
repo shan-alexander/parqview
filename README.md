@@ -56,6 +56,20 @@ Or drop a file or folder onto the window.
 PARQVIEW_X11=1 parqview
 ```
 
+## Themes
+
+Open **View** in the top bar and pick a theme under **Theme**:
+
+| Theme | Look |
+| --- | --- |
+| Quiet dark (default) | Neutral charcoal, with one blue accent for selection and Run |
+| Light | Warm off-white with dark text, for long reading |
+| Ink | Deep blue-black with warm ivory text and one brass accent |
+
+The theme changes at once, without a restart, and is saved as soon as you pick it, so it is remembered between launches even if the app is killed. A missing or unknown saved theme falls back to Quiet dark.
+
+For screenshots and tests, `PARQVIEW_THEME` overrides the saved theme for one launch. Use `quiet-dark`, `light`, or `ink`.
+
 ## Why this exists
 
 | Tool | What got in the way |
