@@ -45,8 +45,13 @@ pub enum JobOutput {
 }
 
 pub enum JobEvent {
+    /// The DuckDB version, or why DuckDB cannot be used. Sent at startup, and
+    /// again before a job for as long as DuckDB has not worked.
     Version(Result<String, String>),
-    Done { id: u64, output: JobOutput },
+    Done {
+        id: u64,
+        output: JobOutput,
+    },
 }
 
 /// Owns the DuckDB worker. Drop cancels the process it is running.
@@ -65,7 +70,9 @@ impl Runtime {
         let worker_control = control.clone();
         thread::Builder::new()
             .name("parqview-duck".into())
-            .spawn(move || worker_loop(job_rx, event_tx, worker_control))
+            .spawn(move || {
+                worker_loop(job_rx, event_tx, worker_control, duck::check_duckdb_version)
+            })
             .expect("spawn duckdb worker");
         Self {
             tx: job_tx,
@@ -117,9 +124,24 @@ fn job_label(kind: &JobKind) -> String {
     }
 }
 
-fn worker_loop(rx: Receiver<Job>, tx: Sender<JobEvent>, ctl: JobControl) {
-    let version = duck::check_duckdb_version().map_err(|e| format!("{e:#}"));
-    if tx.send(JobEvent::Version(version)).is_err() {
+/// `check` is [`duck::check_duckdb_version`], or a stand-in from a test.
+///
+/// Until it succeeds, it runs again before each job, so installing DuckDB is
+/// enough to go on without a restart.
+fn worker_loop(
+    rx: Receiver<Job>,
+    tx: Sender<JobEvent>,
+    ctl: JobControl,
+    check: impl Fn() -> anyhow::Result<String>,
+) {
+    // The startup check is job 0: the first real job, or quitting, cancels it.
+    duck::set_active_job(Some((ctl.clone(), 0)));
+    let first_check = check();
+    duck::set_active_job(None);
+    let mut duckdb_works = first_check.is_ok();
+    if !matches!(&first_check, Err(e) if duck::is_superseded(e))
+        && tx.send(version_event(&first_check)).is_err()
+    {
         return;
     }
 
@@ -130,7 +152,23 @@ fn worker_loop(rx: Receiver<Job>, tx: Sender<JobEvent>, ctl: JobControl) {
         }
         let id = job.id;
         duck::set_active_job(Some((ctl.clone(), id)));
-        let output = execute(job.kind);
+        let mut problem = None;
+        if !duckdb_works {
+            let checked = check();
+            if id != ctl.latest() {
+                duck::set_active_job(None);
+                continue;
+            }
+            if tx.send(version_event(&checked)).is_err() {
+                break;
+            }
+            duckdb_works = checked.is_ok();
+            problem = checked.err();
+        }
+        let output = match problem {
+            None => execute(job.kind),
+            Some(e) => refuse(job.kind, format!("{e:#}")),
+        };
         duck::set_active_job(None);
         if id != ctl.latest() || output_is_superseded(&output) {
             continue;
@@ -138,6 +176,22 @@ fn worker_loop(rx: Receiver<Job>, tx: Sender<JobEvent>, ctl: JobControl) {
         if tx.send(JobEvent::Done { id, output }).is_err() {
             break;
         }
+    }
+}
+
+fn version_event(checked: &anyhow::Result<String>) -> JobEvent {
+    JobEvent::Version(match checked {
+        Ok(version) => Ok(version.clone()),
+        Err(e) => Err(format!("{e:#}")),
+    })
+}
+
+/// The failure of a job that never ran.
+fn refuse(kind: JobKind, message: String) -> JobOutput {
+    match kind {
+        JobKind::Open { .. } => JobOutput::Open(OpenOutcome::Rejected { message }),
+        JobKind::Sql { .. } => JobOutput::Sql(Err(message)),
+        JobKind::Describe { .. } => JobOutput::Describe(Err(message)),
     }
 }
 
@@ -345,6 +399,61 @@ mod tests {
         drop(tx);
         let got = coalesce(sample_job(1), &rx);
         assert_eq!(got.id, 3);
+    }
+
+    #[test]
+    fn duckdb_is_checked_again_until_it_works() {
+        let (job_tx, job_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let ctl = JobControl::new();
+        let worker_ctl = ctl.clone();
+        let checks = std::cell::Cell::new(0);
+        let worker = thread::spawn(move || {
+            worker_loop(job_rx, event_tx, worker_ctl, || {
+                checks.set(checks.get() + 1);
+                match checks.get() {
+                    1 | 2 => Err(anyhow::anyhow!("no duckdb")),
+                    3 => Ok("v9".into()),
+                    _ => panic!("checked again after it worked"),
+                }
+            })
+        });
+        let next = || {
+            event_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("worker event")
+        };
+        // Opening a file that is not there fails before DuckDB is needed.
+        let submit = |id| {
+            ctl.set_latest(id);
+            let kind = JobKind::Open {
+                path: "parqview-no-such-file.parquet".into(),
+                preview_limit: 1,
+                derive_columns: false,
+                sheet: None,
+            };
+            job_tx.send(Job { id, kind }).unwrap();
+        };
+        let expect_rejected = |event, want: &str| match event {
+            JobEvent::Done {
+                output: JobOutput::Open(OpenOutcome::Rejected { message }),
+                ..
+            } => assert!(message.contains(want), "{message}"),
+            _ => panic!("expected a rejected open"),
+        };
+
+        assert!(matches!(next(), JobEvent::Version(Err(e)) if e == "no duckdb"));
+        submit(1);
+        assert!(matches!(next(), JobEvent::Version(Err(_))));
+        expect_rejected(next(), "no duckdb");
+        submit(2);
+        assert!(matches!(next(), JobEvent::Version(Ok(v)) if v == "v9"));
+        expect_rejected(next(), "not found: parqview-no-such-file.parquet");
+        submit(3);
+        expect_rejected(next(), "not found: parqview-no-such-file.parquet");
+
+        drop(job_tx);
+        worker.join().unwrap();
     }
 
     #[test]

@@ -115,6 +115,8 @@ pub struct ParqApp {
     /// `None` until the worker reports. Avoids a false "missing" flash at startup.
     duckdb_version: Option<String>,
     duckdb_checked: bool,
+    /// Why DuckDB cannot be used. `None` while it works or is being checked.
+    duckdb_problem: Option<String>,
 }
 
 impl Default for ParqApp {
@@ -160,6 +162,7 @@ impl Default for ParqApp {
             theme_applied: false,
             duckdb_version: None,
             duckdb_checked: false,
+            duckdb_problem: None,
         }
     }
 }
@@ -757,7 +760,11 @@ impl ParqApp {
             match self.runtime.try_recv() {
                 Ok(jobs::JobEvent::Version(result)) => {
                     self.duckdb_checked = true;
+                    self.duckdb_problem = result.as_ref().err().cloned();
                     self.duckdb_version = result.ok();
+                    if let Some(problem) = self.duckdb_problem.clone() {
+                        self.note_failed(problem);
+                    }
                 }
                 Ok(jobs::JobEvent::Done { id, output }) => {
                     if self.inflight != Some(id) {
@@ -807,7 +814,7 @@ impl eframe::App for ParqApp {
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.tree.focus_filter();
         }
-        if matches!(self.screen, Screen::Loading { .. }) {
+        if matches!(self.screen, Screen::Loading { .. }) || !self.duckdb_checked {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
@@ -833,9 +840,8 @@ impl eframe::App for ParqApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.checkbox(&mut self.show_schema, "schema");
-                        ui.checkbox(&mut self.motion, "motion").on_hover_text(
-                            "Short transitions. Turn off for a still window.",
-                        );
+                        ui.checkbox(&mut self.motion, "motion")
+                            .on_hover_text("Short transitions. Turn off for a still window.");
                         let mut derive_on = self.derive_columns;
                         if ui
                             .checkbox(&mut derive_on, "derive")
@@ -859,13 +865,13 @@ impl eframe::App for ParqApp {
                                     .color(theme::OK),
                             )
                             .on_hover_text("DuckDB CLI is available on PATH");
-                        } else if self.duckdb_checked {
+                        } else if let Some(problem) = &self.duckdb_problem {
                             ui.label(
-                                egui::RichText::new("⚠️ DuckDB missing")
+                                egui::RichText::new("⚠️ DuckDB not ready")
                                     .small()
                                     .color(theme::ERR),
                             )
-                            .on_hover_text("DuckDB CLI not found on PATH!\nInstall DuckDB:\n• macOS: brew install duckdb\n• Windows: winget install DuckDB.DuckDB\n• Linux: nix-env -iA nixpkgs.duckdb / apt install duckdb");
+                            .on_hover_text(problem);
                         } else {
                             ui.label(
                                 egui::RichText::new("checking duckdb…")
