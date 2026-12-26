@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -160,18 +160,64 @@ pub fn duckdb_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("duckdb"))
 }
 
+/// How long DuckDB may take to print its version before it counts as stuck.
+const VERSION_LIMIT: Duration = Duration::from_secs(10);
+
+/// Ask DuckDB for its version. The error text is written for the person using
+/// the app: what is wrong with DuckDB and what to do about it.
 pub fn check_duckdb_version() -> Result<String> {
-    let mut cmd = Command::new(duckdb_bin());
-    cmd.arg("--version");
-    let out = run_duckdb(
-        cmd,
-        format!("failed to spawn duckdb ({})", duckdb_bin().display()),
-    )?;
-    if !out.status.success() {
-        bail!("duckdb --version failed with status {}", out.status);
+    let from_env = std::env::var_os("DUCKDB_BIN").is_some();
+    version_of(&duckdb_bin(), from_env, VERSION_LIMIT)
+}
+
+/// `from_env` says that `bin` came from `DUCKDB_BIN` and not from a search of `PATH`.
+fn version_of(bin: &Path, from_env: bool, limit: Duration) -> Result<String> {
+    let shown = bin.display();
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version").stdin(Stdio::null());
+    let out = match spawn_output(&mut cmd, limit) {
+        Ok(out) => out,
+        Err(e) if is_superseded(&e) => return Err(e),
+        Err(e) if e.is::<TimedOut>() => bail!(
+            "DuckDB did not answer within {} seconds.\n\
+             Check that `{shown} --version` works in a terminal, then try again.",
+            limit.as_secs()
+        ),
+        // A file that is there can still fail with NotFound, when its
+        // interpreter or loader is missing. That is not a wrong path.
+        Err(e) if is_not_found(&e) && !(from_env && bin.exists()) => {
+            if from_env {
+                bail!(
+                    "DuckDB was not found at {shown}, the path in DUCKDB_BIN.\n\
+                     Put DuckDB there and try again, or correct DUCKDB_BIN and restart parqview."
+                );
+            }
+            bail!(
+                "DuckDB was not found. parqview needs the `duckdb` command to read files.\n\
+                 Install it from https://duckdb.org/install/ or set DUCKDB_BIN to its full path.\n\
+                 Then try again. If you changed PATH or DUCKDB_BIN, restart parqview first."
+            );
+        }
+        Err(e) => bail!("DuckDB could not be started ({shown}): {e:#}"),
+    };
+    // Cancelling kills the process, which can look like a failed one here.
+    if job_cancelled() {
+        return Err(superseded());
     }
-    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok(ver)
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "DuckDB could not be started: `{shown} --version` failed ({}).\n{}",
+            out.status,
+            stderr.trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Run SQL; expect JSON array of objects (duckdb -json).
@@ -1020,28 +1066,32 @@ fn columns_from_describe_json(stdout: &str) -> (Vec<String>, Vec<String>) {
     (cols, types)
 }
 
-fn run_duckdb(mut cmd: Command, context: String) -> Result<Output> {
-    match spawn_output(&mut cmd) {
-        Err(e) if is_superseded(&e) => Err(e),
-        other => other.with_context(|| context),
+/// The process was still running at its time limit and has been killed.
+#[derive(Debug)]
+struct TimedOut;
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("timed out")
     }
 }
 
-/// Run `cmd` to completion.
+impl std::error::Error for TimedOut {}
+
+/// Run `cmd` to completion, for at most `limit`.
 ///
-/// With no active job this is `Command::output`. With an active job, stdout and
-/// stderr are drained on side threads (so a large result cannot fill the pipe
-/// and stall) and the child is killed once [`JobControl::latest`] moves on.
-fn spawn_output(cmd: &mut Command) -> Result<Output> {
-    let active = ACTIVE_JOB.with(|slot| slot.borrow().clone());
-    let Some((ctl, job_id)) = active else {
-        return Ok(cmd.output()?);
-    };
+/// Stdout and stderr are drained on side threads (so a large result cannot fill
+/// the pipe and stall). The child is killed when the limit passes, giving
+/// [`TimedOut`], or once [`JobControl::latest`] moves on from the active job.
+fn spawn_output(cmd: &mut Command, limit: Duration) -> Result<Output> {
+    // With no active job, a fresh control never moves on from job 0.
+    let (ctl, job_id) = active_job().unwrap_or_else(|| (JobControl::new(), 0));
     if ctl.latest() != job_id {
         return Err(superseded());
     }
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let started = Instant::now();
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1052,7 +1102,7 @@ fn spawn_output(cmd: &mut Command) -> Result<Output> {
         let mut guard = lock_child(&ctl);
         if ctl.latest() != job_id {
             drop(guard);
-            reap_cancelled(Some(child), stdout_thread, stderr_thread);
+            reap_cancelled(Some(child));
             return Err(superseded());
         }
         *guard = Some(child);
@@ -1060,30 +1110,29 @@ fn spawn_output(cmd: &mut Command) -> Result<Output> {
 
     let status = loop {
         if ctl.latest() != job_id {
-            let child = lock_child(&ctl).take();
-            reap_cancelled(child, stdout_thread, stderr_thread);
+            reap_cancelled(ctl.take_child());
             return Err(superseded());
         }
         let mut guard = lock_child(&ctl);
         let Some(child) = guard.as_mut() else {
-            drop(guard);
-            reap_cancelled(None, stdout_thread, stderr_thread);
             return Err(superseded());
         };
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let mut child = guard.take().unwrap();
-                drop(guard);
-                break child.wait()?;
+            Ok(Some(status)) => {
+                *guard = None;
+                break status;
             }
             Ok(None) => {
                 drop(guard);
+                if started.elapsed() >= limit {
+                    reap_cancelled(ctl.take_child());
+                    return Err(anyhow::Error::new(TimedOut));
+                }
                 thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
                 drop(guard);
-                let child = lock_child(&ctl).take();
-                reap_cancelled(child, stdout_thread, stderr_thread);
+                reap_cancelled(ctl.take_child());
                 return Err(e.into());
             }
         }
@@ -1110,17 +1159,14 @@ fn join_pipe(handle: thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
     handle.join().unwrap_or_default()
 }
 
-fn reap_cancelled(
-    child: Option<std::process::Child>,
-    stdout_thread: thread::JoinHandle<Vec<u8>>,
-    stderr_thread: thread::JoinHandle<Vec<u8>>,
-) {
+/// Kill `child` without waiting for its pipe readers. When DuckDB is started by
+/// a wrapper script, the script's own child can hold the pipes open long after
+/// the script is gone. The readers end by themselves when the pipes close.
+fn reap_cancelled(child: Option<Child>) {
     if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
 }
 
 #[cfg(test)]
@@ -1176,7 +1222,8 @@ mod tests {
 
         let start = std::time::Instant::now();
         let mut cmd = slow_command();
-        let err = spawn_output(&mut cmd).expect_err("slow command should be cancelled");
+        let err = spawn_output(&mut cmd, Duration::from_secs(60))
+            .expect_err("slow command should be cancelled");
         assert!(is_superseded(&err), "{err:#}");
         assert!(
             start.elapsed() < Duration::from_secs(3),
@@ -1185,6 +1232,92 @@ mod tests {
         );
         killer.join().unwrap();
         set_active_job(None);
+    }
+
+    #[test]
+    fn a_missing_duckdb_says_how_to_get_one() {
+        let bin = Path::new("parqview-no-such-duckdb");
+        let on_path = version_of(bin, false, VERSION_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(on_path.contains("https://duckdb.org/install/"), "{on_path}");
+        assert!(on_path.contains("DUCKDB_BIN"), "{on_path}");
+
+        let from_env = version_of(bin, true, VERSION_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(from_env.contains("parqview-no-such-duckdb"), "{from_env}");
+        assert!(from_env.contains("correct DUCKDB_BIN"), "{from_env}");
+        assert!(!on_path.contains("  ") && !from_env.contains("  "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_duckdb_is_given_up_on() {
+        // The script waits on its own child, which keeps the pipes open after
+        // the script is killed.
+        let script = Script::new("#!/bin/sh\nsleep 20\ntrue");
+        let start = Instant::now();
+        let err = version_of(&script.0, true, Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not answer within 1 seconds"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "gave up after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_duckdb_shows_what_it_printed() {
+        let script = Script::new("#!/bin/sh\necho 'libfoo.so: not found' >&2\nexit 127");
+        let err = version_of(&script.0, true, VERSION_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("libfoo.so: not found"), "{err}");
+
+        // The file is there, so the message must not say the path is wrong.
+        let script = Script::new("#!/no/such/interpreter");
+        let err = version_of(&script.0, true, VERSION_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not be started"), "{err}");
+    }
+
+    /// An executable script, deleted on drop.
+    #[cfg(unix)]
+    struct Script(PathBuf);
+
+    #[cfg(unix)]
+    impl Script {
+        /// A shell writes the file. If this process did, a test starting a
+        /// process at that moment could pass on the open file, and running the
+        /// script would fail with "Text file busy".
+        fn new(text: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "parqview-fake-duckdb-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let written = Command::new("sh")
+                .args(["-c", r#"printf '%s\n' "$1" > "$0" && chmod +x "$0""#])
+                .arg(&path)
+                .arg(text)
+                .status()
+                .unwrap();
+            assert!(written.success());
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Script {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 
     #[test]
@@ -1198,7 +1331,7 @@ mod tests {
         set_active_job(Some((ctl, 7)));
         let mut cmd = Command::new(duckdb_bin());
         cmd.args(["-c", "SELECT repeat('x', 200000) AS s"]);
-        let out = spawn_output(&mut cmd).expect("duckdb large read");
+        let out = spawn_output(&mut cmd, Duration::from_secs(60)).expect("duckdb large read");
         set_active_job(None);
         assert!(
             out.status.success(),
