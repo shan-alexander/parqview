@@ -740,6 +740,21 @@ impl ParqApp {
         self.raise_error(message);
     }
 
+    /// Stop the running job. The grid keeps what it had.
+    fn stop_job(&mut self) {
+        // A result that has already arrived is worth more than stopping.
+        self.poll_jobs();
+        if self.inflight.is_none() {
+            return;
+        }
+        self.runtime.cancel();
+        self.inflight = None;
+        self.describe_after_open = false;
+        self.screen = Screen::Ready {
+            status: "stopped".into(),
+        };
+    }
+
     fn mark_ready(&mut self, status: String) {
         self.last_ok = status.clone();
         self.error_banner = None;
@@ -938,6 +953,7 @@ impl eframe::App for ParqApp {
             .show(ctx, |ui| {
                 let motion_on = self.motion;
                 let bolt = motion::zap(ui.ctx(), motion_on, &mut self.run_at);
+                let mut stop = false;
                 ui.horizontal(|ui| match &self.screen {
                     Screen::Idle => {
                         ui.colored_label(theme::text_muted(), IDLE_HINT_FOR_TEST);
@@ -946,6 +962,12 @@ impl eframe::App for ParqApp {
                         let color = motion::tint(theme::accent(), bolt);
                         ui.add(egui::Spinner::new().size(12.0).color(color));
                         ui.colored_label(color, label);
+                        stop = ui
+                            .small_button("Stop")
+                            .on_hover_text(
+                                "Stop this job (Esc). DuckDB restarts, so temporary tables are lost.",
+                            )
+                            .clicked();
                     }
                     Screen::Ready { status } => {
                         let color = motion::tint(theme::ok(), bolt);
@@ -962,6 +984,9 @@ impl eframe::App for ParqApp {
                         ui.colored_label(motion::tint(theme::err(), bolt), "failed");
                     }
                 });
+                if stop {
+                    self.stop_job();
+                }
             });
 
         // ── SQL editor ───────────────────────────────────────────────────
@@ -1756,6 +1781,14 @@ impl eframe::App for ParqApp {
             self.dismiss_error();
         }
         paint_drop_target(ctx);
+
+        // Last, so a menu or the file filter that is open gets Escape first.
+        if self.inflight.is_some()
+            && !ctx.memory(|mem| mem.any_popup_open())
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.stop_job();
+        }
     }
 }
 
@@ -2863,6 +2896,122 @@ mod tests {
             .and_then(|row| row.first())
             .and_then(Cell::as_str);
         assert_eq!(cell, Some("7"));
+    }
+
+    #[test]
+    fn stopping_an_open_keeps_the_previous_file_and_its_data() {
+        if std::process::Command::new(crate::duck::duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("parqview-stop-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let small = dir.0.join("small.csv");
+        std::fs::write(&small, "word\nsmall\n").unwrap();
+        // Opening this registers `data` at once, then counts rows for a while.
+        let big = dir.0.join("big.json");
+        let line = format!("{{\"word\":\"big\",\"pad\":\"{}\"}}\n", "x".repeat(400));
+        std::fs::write(&big, line.repeat(200_000)).unwrap();
+
+        let word = |app: &ParqApp| {
+            let row = app.result.as_ref()?.rows.first()?;
+            row.first()?.as_str().map(str::to_string)
+        };
+        let mut app = ParqApp::default();
+        app.open_data_file(small.clone());
+        app.wait_until_settled();
+        assert_eq!(word(&app).as_deref(), Some("small"));
+
+        for wait in [0, 40, 80, 120, 160, 200, 240, 280] {
+            app.open_data_file(big.clone());
+            std::thread::sleep(Duration::from_millis(wait));
+            app.stop_job();
+            assert!(app.inflight.is_none());
+            if app.open_path.as_ref() == Some(&big) {
+                break; // This machine finished the open before the stop.
+            }
+            assert!(matches!(&app.screen, Screen::Ready { status } if status == "stopped"));
+            assert_eq!(word(&app).as_deref(), Some("small"));
+
+            app.sql = "SELECT word FROM data LIMIT 1".into();
+            app.run_sql();
+            app.wait_until_settled();
+            assert_eq!(word(&app).as_deref(), Some("small"), "after {wait} ms");
+        }
+    }
+
+    #[test]
+    fn stopping_with_nothing_running_changes_nothing() {
+        let mut app = ParqApp::default();
+        app.mark_ready("done".into());
+        app.stop_job();
+        assert!(matches!(&app.screen, Screen::Ready { status } if status == "done"));
+    }
+
+    /// Run one frame of the window without a display. Returns what it painted.
+    fn frame(app: &mut ParqApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut window = eframe::Frame::_new_kittest();
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut window))
+    }
+
+    fn stop_button(output: &egui::FullOutput) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Stop" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn escape_and_the_stop_button_end_a_running_job() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let mut app = ParqApp::default();
+        assert_eq!(stop_button(&frame(&mut app, &ctx, vec![])), None);
+
+        let start = |app: &mut ParqApp| {
+            app.sql = "SELECT sum(random()) FROM range(100000000000)".into();
+            app.run_sql();
+        };
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        start(&mut app);
+        frame(&mut app, &ctx, vec![escape]);
+        assert!(app.inflight.is_none());
+
+        start(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        let at = stop_button(&frame(&mut app, &ctx, vec![])).expect("a Stop button");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, &ctx, vec![button(true)]);
+        frame(&mut app, &ctx, vec![button(false)]);
+        assert!(app.inflight.is_none());
+        assert!(matches!(&app.screen, Screen::Ready { status } if status == "stopped"));
+        assert_eq!(stop_button(&frame(&mut app, &ctx, vec![])), None);
     }
 
     struct TempDir(PathBuf);

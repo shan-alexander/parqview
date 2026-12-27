@@ -344,10 +344,12 @@ pub const SIZE_BUTTON: f32 = 13.5;
 pub const SIZE_HEADING: f32 = 17.0;
 
 pub fn apply_theme(ctx: &egui::Context) {
-    // Fonts are installed once. Reinstalling them on a theme switch dropped the
-    // semibold face and panicked.
-    static FONTS: std::sync::Once = std::sync::Once::new();
-    FONTS.call_once(|| install_fonts(ctx));
+    // Fonts are installed once per context. Reinstalling them on a theme switch
+    // dropped the semibold face and panicked.
+    let installed = egui::Id::new("parqview_fonts_installed");
+    if !ctx.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(installed), true)) {
+        install_fonts(ctx);
+    }
     let p = palette();
     let mut style = (*ctx.style()).clone();
     style.text_styles = [
