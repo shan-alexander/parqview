@@ -57,7 +57,7 @@ fn paint_glow(job: &mut egui::text::LayoutJob, glow: NameGlow) {
     if glow.alpha <= 0.01 || glow.start_byte >= glow.end_byte {
         return;
     }
-    let bg = theme::ACCENT.gamma_multiply(0.45 * glow.alpha.clamp(0.0, 1.0));
+    let bg = theme::accent().gamma_multiply(0.45 * glow.alpha.clamp(0.0, 1.0));
     let mut next = Vec::with_capacity(job.sections.len() + 2);
     for section in std::mem::take(&mut job.sections) {
         let start = section.byte_range.start;
@@ -108,11 +108,11 @@ fn layout_job(text: &str, font: egui::FontId) -> egui::text::LayoutJob {
 
 fn tone_color(tone: Tone) -> Color32 {
     match tone {
-        Tone::Keyword => theme::ACCENT,
-        Tone::String => theme::SQL_STRING,
-        Tone::Number => theme::SQL_NUMBER,
-        Tone::Comment => theme::TEXT_MUTED,
-        Tone::Text => theme::TEXT,
+        Tone::Keyword => theme::sql_keyword(),
+        Tone::String => theme::sql_string(),
+        Tone::Number => theme::sql_number(),
+        Tone::Comment => theme::text_muted(),
+        Tone::Text => theme::text(),
     }
 }
 

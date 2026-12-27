@@ -10,7 +10,7 @@ The window is egui. DuckDB stays a separate `duckdb` process. There is no bundle
 
 **Look at a table.** Data and Profile are separate tabs, so Describe does not replace the preview. The schema panel lists names and types. Click a name to insert the quoted identifier at the caret. Click a column header to sort the full result before the row limit. Shift-click adds a secondary sort. **Clear sort** removes that order and reruns the statement. Click a cell to copy it. Long text and JSON open in an inspector. Copy sends the visible grid out as TSV.
 
-**Write SQL.** The editor colors keywords, strings, numbers, and comments. Run with the button or Ctrl+Enter (Cmd+Enter on macOS). Recent statements stay in History. The editor can fold down to its toolbar. `.sql` files load into the editor. `NaN` and `Infinity` from DuckDB show up as numbers.
+**Write SQL.** The editor colors keywords, strings, numbers, and comments. Run with the button or Ctrl+Enter (Cmd+Enter on macOS). **Stop** in the status bar, or Escape, ends whatever is running and keeps the grid as it was. It restarts DuckDB, so temporary tables are lost. Recent statements stay in History. The editor can fold down to its toolbar. `.sql` files load into the editor. `NaN` and `Infinity` from DuckDB show up as numbers.
 
 **Motion.** Run draws a short bolt, Data and Profile fade, and the schema panel, editor, inspector, and errors slide. A clicked schema name flashes once in the editor. Uncheck **motion** for a still window. That choice is remembered.
 
@@ -55,6 +55,20 @@ Or drop a file or folder onto the window.
 ```bash
 PARQVIEW_X11=1 parqview
 ```
+
+## Themes
+
+Open **View** in the top bar and pick a theme under **Theme**:
+
+| Theme | Look |
+| --- | --- |
+| Ink (default) | Deep blue-black with warm ivory text and one brass accent |
+| Quiet dark | Neutral charcoal, with one blue accent for selection and Run |
+| Light | Warm off-white with dark text, for long reading |
+
+The theme changes at once, without a restart, and is saved as soon as you pick it, so it is remembered between launches even if the app is killed. A missing or unknown saved theme falls back to Ink.
+
+For screenshots and tests, `PARQVIEW_THEME` overrides the saved theme for one launch. Use `ink`, `quiet-dark`, or `light`.
 
 ## Why this exists
 
