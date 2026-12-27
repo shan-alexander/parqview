@@ -16,6 +16,7 @@ mod derive;
 mod describe;
 mod duck;
 mod highlight;
+mod icons;
 mod jobs;
 mod motion;
 mod theme;

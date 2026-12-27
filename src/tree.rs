@@ -228,7 +228,7 @@ impl FolderTree {
         ui.horizontal(|ui| {
             if let Some(parent) = root.parent() {
                 if ui
-                    .button("⬆ Up")
+                    .button("Up")
                     .on_hover_text(format!("Navigate upstream to: {}", parent.display()))
                     .clicked()
                 {
@@ -236,14 +236,14 @@ impl FolderTree {
                 }
             }
             if ui
-                .small_button("↻")
+                .small_button("Reload")
                 .on_hover_text("Refresh folder tree")
                 .clicked()
             {
                 self.refresh();
             }
             if ui
-                .small_button("🏠 CWD")
+                .small_button("CWD")
                 .on_hover_text("Reset root to current working directory")
                 .clicked()
             {
@@ -252,7 +252,7 @@ impl FolderTree {
                 }
             }
             if ui
-                .small_button("📁 Browse…")
+                .small_button("Browse…")
                 .on_hover_text("Choose a folder via OS dialog")
                 .clicked()
             {
@@ -814,9 +814,12 @@ impl FolderTree {
                 let mark_h = ui.spacing().interact_size.y;
                 let (mark_rect, mark_resp) =
                     ui.allocate_exact_size(egui::vec2(16.0, mark_h), egui::Sense::click());
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(16.0, mark_h), egui::Sense::hover());
+                crate::icons::paint_folder(ui.painter(), icon_rect, theme::TEXT_MUTED);
                 let name = ui.selectable_label(
                     false,
-                    egui::RichText::new(format!("📁 {}", row.name)).color(theme::TEXT),
+                    egui::RichText::new(row.name.as_str()).color(theme::TEXT),
                 );
                 let resp = mark_resp.union(name);
                 motion::paint_tree_disclosure(
@@ -855,7 +858,6 @@ impl FolderTree {
         } else {
             let selected = self.selected.as_ref() == Some(&row.path);
             let is_sql = Self::is_sql(&row.path);
-            let icon = file_icon(&row.path);
             let t = motion::fade(
                 ui.ctx(),
                 motion,
@@ -871,7 +873,19 @@ impl FolderTree {
                 ui.add_space(indent + 4.0);
                 let color = motion::mix(resting, theme::ACCENT, t);
                 let fill = theme::BG_SELECTED.gamma_multiply(t);
-                let resp = file_label(ui, format!("{icon} {}", row.name), color, fill);
+                let (icon_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(16.0, ui.spacing().interact_size.y),
+                    egui::Sense::hover(),
+                );
+                let icon_color = if selected { color } else { theme::TEXT_MUTED };
+                crate::icons::paint_file(
+                    ui.painter(),
+                    icon_rect,
+                    crate::icons::file_kind(&row.path),
+                    icon_color,
+                );
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let resp = file_label(ui, row.name.clone(), color, fill);
                 let activate = resp.clicked() || resp.double_clicked();
 
                 if is_sql {
@@ -977,25 +991,6 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-fn file_icon(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "parquet" => "▣",
-        "csv" | "tsv" => "▦",
-        "xlsx" => "▤",
-        "arrow" | "arrows" | "feather" => "▷",
-        "json" => "{ }",
-        "jsonl" | "ndjson" => "☰",
-        "sql" => "Σ",
-        _ => "·",
-    }
 }
 
 #[cfg(test)]
