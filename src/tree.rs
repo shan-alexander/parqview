@@ -270,9 +270,9 @@ impl FolderTree {
             for (idx, (label, target_path)) in crumbs.into_iter().enumerate() {
                 let is_last = idx == last_idx;
                 let text = if is_last {
-                    egui::RichText::new(&label).strong().color(theme::ACCENT)
+                    egui::RichText::new(&label).strong().color(theme::accent())
                 } else {
-                    egui::RichText::new(&label).color(theme::TEXT_MUTED)
+                    egui::RichText::new(&label).color(theme::text_muted())
                 };
                 if ui
                     .link(text)
@@ -282,7 +282,7 @@ impl FolderTree {
                     new_root = Some(target_path);
                 }
                 if !is_last && label != "/" {
-                    ui.label(egui::RichText::new("/").small().color(theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new("/").small().color(theme::text_muted()));
                 }
             }
         });
@@ -370,7 +370,7 @@ impl FolderTree {
             });
 
         if let Some(err) = &self.error {
-            ui.colored_label(theme::ERR, err);
+            ui.colored_label(theme::err(), err);
         }
         action
     }
@@ -816,10 +816,10 @@ impl FolderTree {
                     ui.allocate_exact_size(egui::vec2(16.0, mark_h), egui::Sense::click());
                 let (icon_rect, _) =
                     ui.allocate_exact_size(egui::vec2(16.0, mark_h), egui::Sense::hover());
-                crate::icons::paint_folder(ui.painter(), icon_rect, theme::TEXT_MUTED);
+                crate::icons::paint_folder(ui.painter(), icon_rect, theme::text_muted());
                 let name = ui.selectable_label(
                     false,
-                    egui::RichText::new(row.name.as_str()).color(theme::TEXT),
+                    egui::RichText::new(row.name.as_str()).color(theme::text()),
                 );
                 let resp = mark_resp.union(name);
                 motion::paint_tree_disclosure(
@@ -865,19 +865,19 @@ impl FolderTree {
                 selected,
             );
             let resting = if is_sql {
-                theme::TEXT_MUTED
+                theme::text_muted()
             } else {
-                theme::TEXT
+                theme::text()
             };
             ui.horizontal(|ui| {
                 ui.add_space(indent + 4.0);
-                let color = motion::mix(resting, theme::ACCENT, t);
-                let fill = theme::BG_SELECTED.gamma_multiply(t);
+                let color = motion::mix(resting, theme::accent(), t);
+                let fill = theme::bg_selected().gamma_multiply(t);
                 let (icon_rect, _) = ui.allocate_exact_size(
                     egui::vec2(16.0, ui.spacing().interact_size.y),
                     egui::Sense::hover(),
                 );
-                let icon_color = if selected { color } else { theme::TEXT_MUTED };
+                let icon_color = if selected { color } else { theme::text_muted() };
                 crate::icons::paint_file(
                     ui.painter(),
                     icon_rect,

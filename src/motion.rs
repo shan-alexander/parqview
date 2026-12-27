@@ -39,10 +39,10 @@ pub fn zap(ctx: &egui::Context, enabled: bool, started: &mut Option<f64>) -> Opt
     Some(1.0 - (age / ZAP_SECS) as f32)
 }
 
-/// Blend `base` toward [`theme::BOLT`] while `flash` is `Some`.
+/// Blend `base` toward [`theme::bolt()`] while `flash` is `Some`.
 pub fn tint(base: Color32, flash: Option<f32>) -> Color32 {
     match flash {
-        Some(t) => mix(base, theme::BOLT, (t * 0.85).clamp(0.0, 1.0)),
+        Some(t) => mix(base, theme::bolt(), (t * 0.85).clamp(0.0, 1.0)),
         None => base,
     }
 }
@@ -107,9 +107,9 @@ pub fn paint_disclosure(
         points = points.map(|p| center + (p - center) * 0.88);
     }
     let lit = open_t.max(hover_t * 0.9);
-    let fill = mix(theme::TEXT_MUTED, theme::ACCENT, lit);
-    let fill = mix(fill, theme::BOLT, hover_t * 0.45);
-    let edge = mix(theme::ACCENT_DIM, theme::BOLT, hover_t);
+    let fill = mix(theme::text_muted(), theme::accent(), lit);
+    let fill = mix(fill, theme::bolt(), hover_t * 0.45);
+    let edge = mix(theme::accent_dim(), theme::bolt(), hover_t);
     painter.add(Shape::convex_polygon(
         points.to_vec(),
         fill,
@@ -131,7 +131,7 @@ pub fn paint_tree_disclosure(
     let hover_t = hover(ui.ctx(), motion_on, id.with("hover"), hovered);
     let center = rect.center();
     if hover_t > 0.01 || open_t > 0.04 {
-        let wash = theme::ACCENT.gamma_multiply(0.08 * open_t + 0.20 * hover_t);
+        let wash = theme::accent().gamma_multiply(0.08 * open_t + 0.20 * hover_t);
         ui.painter()
             .circle_filled(center, rect.height() * 0.36, wash);
     }
@@ -142,7 +142,7 @@ pub fn paint_tree_disclosure(
 /// Open is a lit pill with the triangle turned down.
 pub fn sql_toggle(ui: &mut egui::Ui, motion_on: bool, open: bool) -> egui::Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui.fonts(|fonts| fonts.layout_no_wrap("SQL".to_owned(), font, theme::TEXT));
+    let galley = ui.fonts(|fonts| fonts.layout_no_wrap("SQL".to_owned(), font, theme::text()));
     let height = ui.spacing().interact_size.y.max(28.0);
     let width = galley.rect.width() + 48.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
@@ -151,9 +151,9 @@ pub fn sql_toggle(ui: &mut egui::Ui, motion_on: bool, open: bool) -> egui::Respo
     let hover_t = hover(ui.ctx(), motion_on, id.with("hover"), resp.hovered());
     let pressed = resp.is_pointer_button_down_on();
 
-    let fill = mix(theme::BG_RAISED, theme::BG_SELECTED, open_t);
+    let fill = mix(theme::bg_raised(), theme::bg_selected(), open_t);
     let fill = mix(fill, egui::Color32::from_rgb(52, 70, 104), hover_t);
-    let stroke = mix(theme::BORDER, theme::ACCENT, hover_t.max(open_t * 0.8));
+    let stroke = mix(theme::border(), theme::accent(), hover_t.max(open_t * 0.8));
     ui.painter().rect(
         rect,
         egui::CornerRadius::same(7),
@@ -178,7 +178,7 @@ pub fn sql_toggle(ui: &mut egui::Ui, motion_on: bool, open: bool) -> egui::Respo
     let center = egui::pos2(rect.left() + 16.0, rect.center().y);
     if hover_t > 0.04 {
         ui.painter()
-            .circle_filled(center, 9.0, theme::ACCENT.gamma_multiply(0.16 * hover_t));
+            .circle_filled(center, 9.0, theme::accent().gamma_multiply(0.16 * hover_t));
     }
     paint_disclosure(ui.painter(), center, 5.0, open_t, hover_t, pressed);
 
@@ -186,7 +186,7 @@ pub fn sql_toggle(ui: &mut egui::Ui, motion_on: bool, open: bool) -> egui::Respo
         rect.left() + 28.0,
         rect.center().y - galley.rect.height() * 0.5,
     );
-    let color = mix(theme::TEXT_MUTED, theme::TEXT, open_t.max(hover_t));
+    let color = mix(theme::text_muted(), theme::text(), open_t.max(hover_t));
     ui.painter()
         .galley_with_override_text_color(text_pos, galley, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -210,17 +210,17 @@ pub fn paint_bolt(painter: &egui::Painter, rect: Rect, t: f32) {
     if points.len() < 2 {
         return;
     }
-    painter.rect_filled(rect, 4.0, theme::ACCENT.gamma_multiply(0.10 * alpha));
+    painter.rect_filled(rect, 4.0, theme::accent().gamma_multiply(0.10 * alpha));
     painter.add(Shape::line(
         points.clone(),
-        Stroke::new(6.0_f32, theme::ACCENT.gamma_multiply(0.30 * alpha)),
+        Stroke::new(6.0_f32, theme::accent().gamma_multiply(0.30 * alpha)),
     ));
     painter.add(Shape::line(
         points.clone(),
-        Stroke::new(1.6_f32, theme::BOLT.gamma_multiply(alpha)),
+        Stroke::new(1.6_f32, theme::bolt().gamma_multiply(alpha)),
     ));
     if let Some(&head) = points.last() {
-        painter.circle_filled(head, 2.2 + alpha, theme::BOLT.gamma_multiply(alpha));
+        painter.circle_filled(head, 2.2 + alpha, theme::bolt().gamma_multiply(alpha));
     }
 }
 
