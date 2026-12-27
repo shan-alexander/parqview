@@ -227,23 +227,20 @@ impl FolderTree {
 
         ui.horizontal(|ui| {
             if let Some(parent) = root.parent() {
-                if ui
-                    .button("Up")
+                if motion::button(ui, motion, motion::ButtonKind::Small, "Up")
                     .on_hover_text(format!("Navigate upstream to: {}", parent.display()))
                     .clicked()
                 {
                     new_root = Some(parent.to_path_buf());
                 }
             }
-            if ui
-                .small_button("Reload")
+            if motion::button(ui, motion, motion::ButtonKind::Small, "Reload")
                 .on_hover_text("Refresh folder tree")
                 .clicked()
             {
                 self.refresh();
             }
-            if ui
-                .small_button("CWD")
+            if motion::button(ui, motion, motion::ButtonKind::Small, "CWD")
                 .on_hover_text("Reset root to current working directory")
                 .clicked()
             {
@@ -251,8 +248,7 @@ impl FolderTree {
                     new_root = Some(cwd);
                 }
             }
-            if ui
-                .small_button("Browse…")
+            if motion::button(ui, motion, motion::ButtonKind::Small, "Browse…")
                 .on_hover_text("Choose a folder via OS dialog")
                 .clicked()
             {
@@ -337,7 +333,9 @@ impl FolderTree {
                 filter_focused = output.response.has_focus();
             }
             if !self.filter.is_empty()
-                && ui.small_button("×").on_hover_text("Clear filter").clicked()
+                && motion::button(ui, motion, motion::ButtonKind::Small, "×")
+                    .on_hover_text("Clear filter")
+                    .clicked()
             {
                 self.filter.clear();
             }
@@ -355,6 +353,9 @@ impl FolderTree {
             .id_salt("folder_tree_scroll")
             .auto_shrink([false, false])
             .show_rows(ui, row_h, total, |ui, range| {
+                // Reserved so the sliding selection paints behind the rows.
+                let highlight_slot = ui.painter().add(egui::Shape::Noop);
+                let mut selected_rect = None;
                 if let Some(index) = self.scroll_to.take() {
                     let y = index as f32 * (row_h + ui.spacing().item_spacing.y);
                     ui.scroll_to_rect(
@@ -363,9 +364,21 @@ impl FolderTree {
                     );
                 }
                 for row in self.rows_in(&root, range) {
-                    if let Some(a) = self.draw_row(ui, &row, motion) {
+                    if let Some(a) = self.draw_row(ui, &row, motion, &mut selected_rect) {
                         action = Some(a);
                     }
+                }
+                let slide = motion::slide_rect(
+                    ui.ctx(),
+                    motion,
+                    egui::Id::new("tree_selection_slide"),
+                    selected_rect,
+                );
+                if let Some(rect) = slide {
+                    ui.painter().set(
+                        highlight_slot,
+                        egui::Shape::rect_filled(rect, 4.0, theme::bg_selected()),
+                    );
                 }
             });
 
@@ -803,7 +816,13 @@ impl FolderTree {
         None
     }
 
-    fn draw_row(&mut self, ui: &mut egui::Ui, row: &TreeRow, motion: bool) -> Option<TreeAction> {
+    fn draw_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        row: &TreeRow,
+        motion: bool,
+        selected_rect: &mut Option<egui::Rect>,
+    ) -> Option<TreeAction> {
         let mut action = None;
         let indent = (row.depth as f32) * 14.0;
         if row.is_dir {
@@ -858,12 +877,6 @@ impl FolderTree {
         } else {
             let selected = self.selected.as_ref() == Some(&row.path);
             let is_sql = Self::is_sql(&row.path);
-            let t = motion::fade(
-                ui.ctx(),
-                motion,
-                egui::Id::new("tree_row_sel").with(&row.path),
-                selected,
-            );
             let resting = if is_sql {
                 theme::text_muted()
             } else {
@@ -871,8 +884,7 @@ impl FolderTree {
             };
             ui.horizontal(|ui| {
                 ui.add_space(indent + 4.0);
-                let color = motion::mix(resting, theme::accent(), t);
-                let fill = theme::bg_selected().gamma_multiply(t);
+                let color = if selected { theme::accent() } else { resting };
                 let (icon_rect, _) = ui.allocate_exact_size(
                     egui::vec2(16.0, ui.spacing().interact_size.y),
                     egui::Sense::hover(),
@@ -885,7 +897,16 @@ impl FolderTree {
                     icon_color,
                 );
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let resp = file_label(ui, row.name.clone(), color, fill);
+                let resp = file_label(ui, row.name.clone(), color, egui::Color32::TRANSPARENT);
+                if selected {
+                    let row_rect = ui.max_rect();
+                    let top = resp.rect.top().min(icon_rect.top());
+                    let bottom = resp.rect.bottom().max(icon_rect.bottom());
+                    *selected_rect = Some(egui::Rect::from_min_max(
+                        egui::pos2(row_rect.left(), top),
+                        egui::pos2(row_rect.right(), bottom),
+                    ));
+                }
                 let activate = resp.clicked() || resp.double_clicked();
 
                 if is_sql {
@@ -959,7 +980,7 @@ fn file_label(
         ui.allocate_exact_size(egui::vec2(text_size.x, height), egui::Sense::click());
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, 4.0, egui::Color32::from_rgb(48, 58, 78));
+            .rect_filled(rect, 4.0, theme::hover().gamma_multiply(0.6));
     }
     if fill.a() > 0 {
         ui.painter().rect_filled(rect, 4.0, fill);

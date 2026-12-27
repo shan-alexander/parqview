@@ -192,9 +192,9 @@ pub fn sql_toggle(ui: &mut egui::Ui, motion_on: bool, open: bool) -> egui::Respo
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-#[allow(dead_code)] // Kept: S may want the Run bolt back.
 /// A bolt across `rect`. `t` is 1 at the click and 0 when the strike is over.
 /// The line draws on in the first part of the flash, then fades.
+#[allow(dead_code)] // Kept: S may want the Run bolt back.
 pub fn paint_bolt(painter: &egui::Painter, rect: Rect, t: f32) {
     if rect.width() < 8.0 || rect.height() < 2.0 {
         return;
@@ -323,4 +323,213 @@ mod tests {
         assert!((spin_scale(0.0, 0.0) - 1.0).abs() < 0.001);
         assert!((spin_scale(1.0, 0.0) - 1.0).abs() < 0.001);
     }
+}
+
+/// How long a pressed button takes to ease back.
+pub const PRESS_SECS: f32 = 0.14;
+/// How long the Copy check stays visible.
+pub const CHECK_SECS: f64 = 1.0;
+
+/// Look of a shared button.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonKind {
+    /// Ordinary raised button.
+    Normal,
+    /// Smaller padding, for toolbars and the file panel.
+    Small,
+    /// The primary action, filled with the accent.
+    Primary,
+}
+
+/// Eased press amount: 1 while held, easing back to 0 after release.
+fn press_amount(ctx: &egui::Context, id: egui::Id, down: bool, enabled: bool) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let key = id.with("press_release");
+    if down {
+        ctx.data_mut(|d| d.insert_temp(key, (now, true)));
+        return 1.0;
+    }
+    if !enabled {
+        return 0.0;
+    }
+    let Some((released_at, was_down)) = ctx.data(|d| d.get_temp::<(f64, bool)>(key)) else {
+        return 0.0;
+    };
+    let released_at = if was_down {
+        ctx.data_mut(|d| d.insert_temp(key, (now, false)));
+        now
+    } else {
+        released_at
+    };
+    let age = ((now - released_at) / PRESS_SECS as f64) as f32;
+    if age >= 1.0 {
+        return 0.0;
+    }
+    ctx.request_repaint();
+    let t = 1.0 - age;
+    t * t
+}
+
+/// Shared button. Hover fades in over about 100 ms, a press darkens the fill
+/// and dips the label by 1 px, then eases back. The allocated size never changes.
+/// Keyboard focus draws an accent ring.
+pub fn button(ui: &mut egui::Ui, motion_on: bool, kind: ButtonKind, text: &str) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let (fg, base) = match kind {
+        ButtonKind::Primary => (theme::on_accent(), theme::accent()),
+        _ => (theme::text(), theme::bg_raised()),
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let pad = match kind {
+        ButtonKind::Small => egui::vec2(7.0, 2.0),
+        _ => ui.spacing().button_padding,
+    };
+    let mut size = galley.size() + 2.0 * pad;
+    size.y = size.y.max(ui.spacing().interact_size.y);
+    size.x = size.x.max(size.y);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hover_t = hover(ui.ctx(), motion_on, resp.id.with("hover"), resp.hovered());
+        let down = resp.is_pointer_button_down_on();
+        let press_t = press_amount(ui.ctx(), resp.id, down, motion_on);
+        let hover_fill = match kind {
+            ButtonKind::Primary => mix(base, fg, 0.12),
+            _ => theme::hover(),
+        };
+        let mut fill = mix(base, hover_fill, hover_t);
+        let pressed_fill = match kind {
+            ButtonKind::Primary => mix(base, Color32::BLACK, 0.18),
+            _ => mix(
+                base,
+                if theme::look().is_light() {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                },
+                0.10,
+            ),
+        };
+        fill = mix(fill, pressed_fill, press_t);
+        let radius = egui::CornerRadius::same(5);
+        ui.painter().rect_filled(rect, radius, fill);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                radius,
+                Stroke::new(1.5_f32, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let dip = if motion_on {
+            press_t
+        } else if down {
+            1.0
+        } else {
+            0.0
+        };
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5 + dip,
+        );
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Soft glow around `rect` while a run flash is active. `t` is 1 at the click.
+pub fn paint_glow(painter: &egui::Painter, rect: egui::Rect, t: f32) {
+    let t = t.clamp(0.0, 1.0);
+    let accent = theme::accent();
+    for (grow, alpha) in [(1.5, 0.55), (4.0, 0.30), (7.0, 0.14)] {
+        painter.rect_stroke(
+            rect.expand(grow),
+            egui::CornerRadius::same(6 + grow as u8),
+            Stroke::new(2.0_f32, accent.gamma_multiply(alpha * t)),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// Progress of the Copy check: `Some(alpha)` while it shows, fading at the end.
+pub fn check_flash(ctx: &egui::Context, enabled: bool, started: &mut Option<f64>) -> Option<f32> {
+    let at = (*started)?;
+    let age = ctx.input(|i| i.time) - at;
+    if !(0.0..CHECK_SECS).contains(&age) {
+        *started = None;
+        return None;
+    }
+    if !enabled {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(CHECK_SECS - age));
+        return Some(1.0);
+    }
+    ctx.request_repaint();
+    let fade_from = CHECK_SECS - 0.18;
+    Some(if age > fade_from {
+        (1.0 - (age - fade_from) / 0.18) as f32
+    } else {
+        1.0
+    })
+}
+
+/// Where a sliding highlight is, and where it is heading.
+#[derive(Clone, Copy, Debug)]
+struct Slide {
+    from: egui::Rect,
+    to: egui::Rect,
+    started: f64,
+}
+
+/// Rectangle of a selection highlight that slides to `target` over [`SECS`].
+/// The first time it appears it snaps. Motion off snaps. Returns `None` when
+/// there is no selection to show.
+pub fn slide_rect(
+    ctx: &egui::Context,
+    enabled: bool,
+    id: egui::Id,
+    target: Option<egui::Rect>,
+) -> Option<egui::Rect> {
+    let Some(target) = target else {
+        ctx.data_mut(|d| d.remove::<Slide>(id));
+        return None;
+    };
+    let now = ctx.input(|i| i.time);
+    let prev = ctx.data(|d| d.get_temp::<Slide>(id));
+    let mut slide = match prev {
+        Some(s) => s,
+        None => Slide {
+            from: target,
+            to: target,
+            started: now - 10.0,
+        },
+    };
+    if slide.to != target {
+        let current = slide_at(&slide, now);
+        slide = Slide {
+            from: current,
+            to: target,
+            started: now,
+        };
+    }
+    if !enabled {
+        slide = Slide {
+            from: target,
+            to: target,
+            started: now - 10.0,
+        };
+    }
+    ctx.data_mut(|d| d.insert_temp(id, slide));
+    let age = ((now - slide.started) / SECS as f64) as f32;
+    if age < 1.0 && slide.from != slide.to {
+        ctx.request_repaint();
+    }
+    Some(slide_at(&slide, now))
+}
+
+fn slide_at(slide: &Slide, now: f64) -> egui::Rect {
+    let t = (((now - slide.started) / SECS as f64) as f32).clamp(0.0, 1.0);
+    let e = egui::emath::easing::cubic_out(t);
+    egui::Rect::from_min_max(
+        slide.from.min + (slide.to.min - slide.from.min) * e,
+        slide.from.max + (slide.to.max - slide.from.max) * e,
+    )
 }
