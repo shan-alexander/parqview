@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -129,21 +129,22 @@ fn superseded() -> anyhow::Error {
     anyhow::Error::new(Superseded)
 }
 
-/// The persistent DuckDB process exited or could not be read.
+/// The persistent DuckDB process exited or could not be read. Holds what it
+/// wrote to stderr, which is empty when it was killed.
 #[derive(Debug)]
-struct SessionDied;
+struct SessionDied(String);
 
 impl std::fmt::Display for SessionDied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("duckdb session exited")
+        f.write_str("duckdb session exited")?;
+        if !self.0.is_empty() {
+            write!(f, ": {}", self.0)?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for SessionDied {}
-
-fn session_died() -> anyhow::Error {
-    anyhow::Error::new(SessionDied)
-}
 
 fn is_session_died(err: &anyhow::Error) -> bool {
     err.chain()
@@ -287,14 +288,15 @@ const NONFINITE_NEG_INF: &str = "\u{1}-Infinity";
 /// Parse one DuckDB `-json` value.
 ///
 /// DuckDB emits bare `NaN`, `Infinity`, and `-Infinity`. Those are not JSON.
-/// They become numbers in the grid. A JSON string `"NaN"` is left as text.
+/// DuckDB 1.4 writes the infinities as `1e999` and `-1e999`, which no `f64` can
+/// hold. All of them become numbers in the grid. A JSON string `"NaN"` is left as text.
 fn parse_duckdb_json(text: &str) -> Result<Value> {
     let normalized = normalize_nonfinite_json(text);
     serde_json::from_str(normalized.as_ref()).with_context(|| format!("parse duckdb JSON:\n{text}"))
 }
 
 fn normalize_nonfinite_json(text: &str) -> Cow<'_, str> {
-    if !text.contains("NaN") && !text.contains("Infinity") {
+    if !text.contains("NaN") && !text.contains("Infinity") && !text.contains("1e999") {
         return Cow::Borrowed(text);
     }
     let bytes = text.as_bytes();
@@ -346,10 +348,16 @@ fn nonfinite_at(bytes: &[u8], i: usize) -> Option<(usize, &'static str)> {
         if token_at(bytes, rest, b"Infinity") {
             return Some((1 + "Infinity".len(), "\"\\u0001-Infinity\""));
         }
+        if token_at(bytes, rest, b"1e999") {
+            return Some((1 + "1e999".len(), "\"\\u0001-Infinity\""));
+        }
         return None;
     }
     if token_at(bytes, i, b"Infinity") {
         return Some(("Infinity".len(), "\"\\u0001Infinity\""));
+    }
+    if token_at(bytes, i, b"1e999") {
+        return Some(("1e999".len(), "\"\\u0001Infinity\""));
     }
     if token_at(bytes, i, b"NaN") {
         return Some((3, "\"\\u0001NaN\""));
@@ -537,12 +545,31 @@ struct DuckSession {
     nanoarrow: bool,
     /// Set while INSTALL/LOAD runs, so that statement does not load itself again.
     preparing: bool,
+    /// Stderr set aside until the first statement is answered, then `None`.
+    /// A DuckDB that rejects our arguments explains itself here and exits.
+    startup_stderr: Option<String>,
+}
+
+/// Set once this DuckDB has rejected `-no-init`, which 1.5.0 and older lack.
+static NO_INIT_REJECTED: AtomicBool = AtomicBool::new(false);
+
+/// Arguments for a session that ignores the user's `~/.duckdbrc`.
+///
+/// `-no-init` is preferred. Older versions get an empty init file instead.
+fn session_args(no_init_rejected: bool) -> &'static [&'static str] {
+    if !no_init_rejected {
+        &["-json", "-interactive", "-no-init"]
+    } else if cfg!(windows) {
+        &["-json", "-interactive", "-init", "NUL"]
+    } else {
+        &["-json", "-interactive", "-init", "/dev/null"]
+    }
 }
 
 impl DuckSession {
     fn spawn() -> Result<Self> {
         let mut cmd = Command::new(duckdb_bin());
-        cmd.args(["-json", "-interactive", "-no-init"]);
+        cmd.args(session_args(NO_INIT_REJECTED.load(Ordering::Relaxed)));
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -580,6 +607,7 @@ impl DuckSession {
             excel: false,
             nanoarrow: false,
             preparing: false,
+            startup_stderr: Some(String::new()),
         })
     }
 
@@ -669,6 +697,9 @@ impl DuckSession {
         self.ensure_running()?;
         {
             let mut buf = self.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(startup) = &mut self.startup_stderr {
+                startup.push_str(&buf);
+            }
             buf.clear();
         }
         self.park();
@@ -678,8 +709,7 @@ impl DuckSession {
         }
         let token = marker_token();
         if let Err(e) = self.write_statement(&stmt, &token) {
-            self.shutdown();
-            return Err(session_died().context(e));
+            return Err(self.died().context(e));
         }
 
         // DuckDB splits a JSON array across lines once it has more than one
@@ -695,6 +725,7 @@ impl DuckSession {
             match self.stdout_rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(Ok(line)) => {
                     if is_marker_line(&line, &token) {
+                        self.startup_stderr = None;
                         break;
                     }
                     if pending.is_empty() {
@@ -708,18 +739,15 @@ impl DuckSession {
                     take_complete_json(&mut pending, &mut last_json);
                 }
                 Ok(Err(e)) => {
-                    self.shutdown();
-                    return Err(session_died().context(e));
+                    return Err(self.died().context(e));
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    let cancelled = job_cancelled();
-                    self.shutdown();
-                    return if cancelled {
-                        Err(superseded())
-                    } else {
-                        Err(session_died())
-                    };
+                    if job_cancelled() {
+                        self.shutdown();
+                        return Err(superseded());
+                    }
+                    return Err(self.died());
                 }
             }
         }
@@ -727,7 +755,7 @@ impl DuckSession {
             return if job_cancelled() {
                 Err(superseded())
             } else {
-                Err(session_died())
+                Err(self.died())
             };
         }
         if job_cancelled() {
@@ -766,9 +794,31 @@ impl DuckSession {
         if running {
             Ok(())
         } else {
-            self.shutdown();
-            Err(session_died())
+            Err(self.died())
         }
+    }
+
+    /// Shut the session and report why the process went away.
+    fn died(&mut self) -> anyhow::Error {
+        let reader = self.stderr_thread.take();
+        self.shutdown();
+        // The process is gone, so its stderr ends as soon as the reader catches
+        // up. The bound covers a pipe that something else still holds open.
+        if let Some(reader) = reader {
+            for _ in 0..100 {
+                if reader.is_finished() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut stderr = self.startup_stderr.take().unwrap_or_default();
+        stderr.push_str(&self.stderr_text());
+        // `query_json` retries a dead session once, now without the flag.
+        if stderr.contains("-no-init") {
+            NO_INIT_REJECTED.store(true, Ordering::Relaxed);
+        }
+        anyhow::Error::new(SessionDied(stderr.trim().to_string()))
     }
 
     fn park(&mut self) {
@@ -920,10 +970,20 @@ fn terminate_sql(sql: &str) -> Result<String> {
     }
 }
 
+/// Text from the first `[` that opens JSON.
+///
+/// DuckDB 1.5 colors its startup hint and resets the color at the start of the
+/// first result line (`ESC[00m[{"a":1}]`). The `[` of an escape is not JSON.
 fn bracket_payload(line: &str) -> Option<&str> {
     let t = line.trim();
-    let i = t.find('[')?;
-    Some(t[i..].trim())
+    let (i, _) = t
+        .match_indices('[')
+        .find(|(i, _)| !t[..*i].ends_with('\u{1b}'))?;
+    // DuckDB 1.5.0 writes an empty result as an unclosed object.
+    Some(match &t[i..] {
+        "[{]" => "[]",
+        payload => payload,
+    })
 }
 
 /// Move every complete JSON value out of `buf`. The last one is kept.
@@ -1255,6 +1315,74 @@ mod tests {
         take_complete_json(&mut buf, &mut last);
         assert!(last.unwrap().contains("revenue"));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_color_reset_before_the_json_is_not_part_of_it() {
+        let result = "\u{1b}[00m[{\"a\":[1,2]}]\n";
+        assert_eq!(bracket_payload(result), Some("[{\"a\":[1,2]}]"));
+        assert_eq!(bracket_payload("[{\"a\":1}]"), Some("[{\"a\":1}]"));
+        let hint = "\u{1b}[90mEnter \".help\" for usage hints.\n";
+        assert_eq!(bracket_payload(hint), None);
+        // A first statement with no rows puts the marker on the reset line.
+        // Missing it leaves the reader waiting forever.
+        let marker = "\u{1b}[00m[{\"pv_marker\":\"pvm1\"}]\n";
+        assert!(is_marker_line(marker, "pvm1"));
+        assert!(!is_marker_line(marker, "pvm2"));
+    }
+
+    #[test]
+    fn an_unclosed_empty_result_reads_as_no_rows() {
+        let mut buf = bracket_payload("\u{1b}[00m[{]\n").unwrap().to_string();
+        let mut last = None;
+        take_complete_json(&mut buf, &mut last);
+        assert_eq!(last.as_deref(), Some("[]"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn overflowing_exponents_from_duckdb_1_4_are_infinities() {
+        let line = r#"[{"pos":1e999,"neg":-1e999,"text":"1e999","big":1e99}]"#;
+        let val = parse_duckdb_json(line).expect("1.4 infinities");
+        let (_, rows) = columns_and_rows(val.as_array().unwrap()).unwrap();
+        assert_eq!(rows[0][0], Cell::Number("Infinity".into()));
+        assert_eq!(rows[0][1], Cell::Number("-Infinity".into()));
+        assert_eq!(rows[0][2], Cell::Text("1e999".into()));
+        assert_eq!(rows[0][3], Cell::Number("1e+99".into()));
+    }
+
+    #[test]
+    fn wide_numbers_keep_every_digit() {
+        // DuckDB 1.4 writes DECIMAL and HUGEINT as bare JSON numbers.
+        let line = r#"[{"d":12345678901234567890.123456789,"h":170141183460469231731687303715884105727,"p":6.40}]"#;
+        let val = parse_duckdb_json(line).expect("wide numbers");
+        let (_, rows) = columns_and_rows(val.as_array().unwrap()).unwrap();
+        assert_eq!(rows[0][0].as_str(), Some("12345678901234567890.123456789"));
+        assert_eq!(
+            rows[0][1].as_str(),
+            Some("170141183460469231731687303715884105727")
+        );
+        assert_eq!(rows[0][2].as_str(), Some("6.40"));
+    }
+
+    #[test]
+    fn a_dead_session_repeats_what_duckdb_said() {
+        let silent = anyhow::Error::new(SessionDied(String::new()));
+        assert_eq!(silent.to_string(), "duckdb session exited");
+        let spoke = anyhow::Error::new(SessionDied("unknown option: -json".into()));
+        assert_eq!(
+            spoke.to_string(),
+            "duckdb session exited: unknown option: -json"
+        );
+        assert!(is_session_died(&spoke.context("preview")));
+    }
+
+    #[test]
+    fn session_args_skip_the_init_file_on_every_version() {
+        assert!(session_args(false).contains(&"-no-init"));
+        let older = session_args(true);
+        assert!(!older.contains(&"-no-init"), "{older:?}");
+        assert!(older.contains(&"-init"), "{older:?}");
     }
 
     #[test]

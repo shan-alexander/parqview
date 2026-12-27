@@ -20,7 +20,7 @@ egui = "0.31"
 egui_extras = { version = "0.31", features = ["all_loaders"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 anyhow = "1"
 libc = "0.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
