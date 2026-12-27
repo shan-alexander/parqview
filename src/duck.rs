@@ -676,7 +676,9 @@ impl DuckSession {
     /// Column names and types for an empty result. Cancel and a dead process
     /// propagate; a describe failure leaves the columns blank.
     fn describe_columns(&mut self, sql: &str) -> Result<(Vec<String>, Vec<String>)> {
-        let q = format!("SELECT column_name, column_type FROM (DESCRIBE ({sql}))");
+        // A closing semicolon or comment would end or hide the parentheses.
+        let body = scan_sql(sql)?.body;
+        let q = format!("SELECT column_name, column_type FROM (DESCRIBE ({body}))");
         match self.exec(&q) {
             Ok(line) => Ok(columns_from_describe_json(&line)),
             Err(e) if is_superseded(&e) || is_session_died(&e) => Err(e),
@@ -684,13 +686,14 @@ impl DuckSession {
         }
     }
 
-    /// Run one statement. `Ok("")` means the statement produced no JSON row set
-    /// (a view, for example).
+    /// Run `sql`. `Ok("")` means it produced no JSON row set (a view, for
+    /// example). When any of several statements fails, the whole call fails.
     fn exec(&mut self, sql: &str) -> Result<String> {
         if !self.preparing {
             self.prepare_extensions(sql)?;
         }
-        let stmt = terminate_sql(sql)?;
+        let scan = scan_sql(sql)?;
+        let stmt = format!("{};", scan.body);
         if job_cancelled() {
             return Err(superseded());
         }
@@ -724,8 +727,18 @@ impl DuckSession {
             }
             match self.stdout_rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(Ok(line)) => {
-                    if is_marker_line(&line, &token) {
+                    if let Some(before) = split_marker(&line, &token) {
                         self.startup_stderr = None;
+                        // DuckDB 2.0 leaves a result open when a row fails, and
+                        // the marker then follows on the same line.
+                        let piece = if pending.is_empty() {
+                            bracket_payload(before)
+                        } else {
+                            Some(before)
+                        };
+                        if let Some(value) = piece.and_then(|piece| pending.push(piece)) {
+                            last_json = Some(value);
+                        }
                         break;
                     }
                     let piece = if pending.is_empty() {
@@ -763,6 +776,14 @@ impl DuckSession {
         if job_cancelled() {
             self.shutdown();
             return Err(superseded());
+        }
+        // A complete result from a single statement cannot come with an error.
+        // Otherwise a row may have failed part way, or another statement failed.
+        if !pending.is_empty() || (last_json.is_some() && scan.several) {
+            let err = self.wait_stderr();
+            if has_error_line(&err) {
+                bail!("{err}");
+            }
         }
         if last_json.is_none() && !pending.is_empty() {
             last_json = Some(pending.text);
@@ -960,16 +981,139 @@ fn needs_arrow(sql_lower: &str) -> bool {
         || sql_lower.contains(".arrow")
 }
 
-fn terminate_sql(sql: &str) -> Result<String> {
-    let t = sql.trim();
-    if t.is_empty() {
+/// What a statement needs before it goes to DuckDB's shell.
+#[derive(Debug, PartialEq)]
+struct SqlScan<'a> {
+    /// The SQL without the semicolons, comments and blanks after its last token.
+    body: &'a str,
+    /// More than one statement.
+    several: bool,
+}
+
+/// Find where `sql` really ends, by the shell's own quoting rules.
+///
+/// The shell reads until it meets a semicolon outside quotes and comments. SQL
+/// that leaves one open would take in the marker statement too, and no answer
+/// would ever come, so that is an error here.
+fn scan_sql(sql: &str) -> Result<SqlScan<'_>> {
+    let sql = sql.trim_start();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut end = 0;
+    let mut ended = false;
+    let mut several = false;
+    while i < bytes.len() {
+        let start = i;
+        let rest = &bytes[i..];
+        let (what, close) = match bytes[i] {
+            b if b.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            b';' => {
+                ended = end > 0;
+                i += 1;
+                continue;
+            }
+            b'-' if rest.starts_with(b"--") => {
+                i = find_from(bytes, i, b"\n").unwrap_or(bytes.len());
+                continue;
+            }
+            b'/' if rest.starts_with(b"/*") => match find_from(bytes, i + 2, b"*/") {
+                Some(at) => {
+                    i = at + 2;
+                    continue;
+                }
+                None => ("comment", None),
+            },
+            b'\'' => (
+                "quoted text",
+                quote_end(bytes, i, b'\'', is_escape_string(bytes, i)),
+            ),
+            b'"' => ("quoted name", quote_end(bytes, i, b'"', false)),
+            b'$' => match dollar_tag(bytes, i) {
+                Some(tag) => (
+                    "dollar-quoted text",
+                    find_from(bytes, i + tag.len(), tag).map(|at| at + tag.len()),
+                ),
+                None => ("", Some(i + 1)),
+            },
+            _ => ("", Some(i + 1)),
+        };
+        let Some(close) = close else {
+            let line = 1 + bytes[..start].iter().filter(|b| **b == b'\n').count();
+            bail!("unfinished SQL: the {what} that starts on line {line} is never closed");
+        };
+        several |= ended;
+        i = close;
+        end = close;
+    }
+    if end == 0 {
         bail!("empty SQL");
     }
-    if t.ends_with(';') {
-        Ok(t.to_string())
-    } else {
-        Ok(format!("{t};"))
+    Ok(SqlScan {
+        body: &sql[..end],
+        several,
+    })
+}
+
+fn find_from(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    bytes[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|at| from + at)
+}
+
+/// Index past the quote that closes the one at `start`.
+fn quote_end(bytes: &[u8], start: usize, quote: u8, escapes: bool) -> Option<usize> {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if escapes && bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            // A doubled quote is one quote character, still inside the text.
+            if bytes.get(i + 1) != Some(&quote) {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        i += 1;
     }
+    None
+}
+
+/// `E'...'` takes backslash escapes. In `DATE'...'` the `E` is part of a word.
+fn is_escape_string(bytes: &[u8], quote: usize) -> bool {
+    quote > 0
+        && matches!(bytes[quote - 1], b'e' | b'E')
+        && (quote < 2 || !is_word_byte(bytes[quote - 2]))
+}
+
+/// The opening `$$` or `$tag$` at `start`. `$1`, `$name` and `a$b$c` are not.
+fn dollar_tag(bytes: &[u8], start: usize) -> Option<&[u8]> {
+    if start > 0 && is_word_byte(bytes[start - 1]) {
+        return None;
+    }
+    let len = bytes[start + 1..].iter().position(|b| *b == b'$')?;
+    let name = &bytes[start + 1..start + 1 + len];
+    if name.first().is_some_and(u8::is_ascii_digit) || !name.iter().all(|b| is_word_byte(*b)) {
+        return None;
+    }
+    Some(&bytes[start..start + len + 2])
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || !b.is_ascii()
+}
+
+/// True for DuckDB's `Binder Error: ...` and the like, not for a plain notice.
+fn has_error_line(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.split_once("Error:")
+            .is_some_and(|(kind, _)| kind.chars().all(|c| c.is_ascii_alphabetic() || c == ' '))
+    })
 }
 
 /// Text from the first `[` that opens JSON.
@@ -1059,12 +1203,17 @@ impl JsonStream {
     }
 }
 
-fn is_marker_line(line: &str, token: &str) -> bool {
-    let Some(payload) = bracket_payload(line) else {
-        return false;
-    };
-    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-    compact == format!("[{{\"pv_marker\":\"{token}\"}}]")
+/// Text before the marker if `line` ends with it. Usually that is empty.
+fn split_marker<'a>(line: &'a str, token: &str) -> Option<&'a str> {
+    let (before, after) = line.rsplit_once("\"pv_marker\"")?;
+    let value = after.trim_start().strip_prefix(':')?.trim_start();
+    let close = value.strip_prefix('"')?.strip_prefix(token)?;
+    let close = close.strip_prefix('"')?.trim_start().strip_prefix('}')?;
+    if close.trim() != "]" {
+        return None;
+    }
+    let before = before.trim_end().strip_suffix('{')?.trim_end();
+    before.strip_suffix('[')
 }
 
 fn empty_result(sql: &str, elapsed_ms: u128) -> QueryResult {
@@ -1398,8 +1547,135 @@ mod tests {
         // A first statement with no rows puts the marker on the reset line.
         // Missing it leaves the reader waiting forever.
         let marker = "\u{1b}[00m[{\"pv_marker\":\"pvm1\"}]\n";
-        assert!(is_marker_line(marker, "pvm1"));
-        assert!(!is_marker_line(marker, "pvm2"));
+        assert_eq!(split_marker(marker, "pvm1").and_then(bracket_payload), None);
+        assert_eq!(split_marker(marker, "pvm2"), None);
+    }
+
+    #[test]
+    fn a_marker_can_follow_a_result_that_was_left_open() {
+        let marker = "[{\"pv_marker\":\"pvm1\"}]\n";
+        assert_eq!(split_marker(marker, "pvm1"), Some(""));
+        assert_eq!(split_marker(&format!("[{marker}"), "pvm1"), Some("["));
+        let text = "{\"a\":\"[{\\\"pv_marker\\\":\\\"pvm1\\\"}]\"}]\n";
+        assert_eq!(split_marker(text, "pvm1"), None);
+    }
+
+    #[test]
+    fn sql_ends_at_its_last_token() {
+        for (sql, body, several) in [
+            ("SELECT 1", "SELECT 1", false),
+            (" SELECT 1 ; ;\n", "SELECT 1", false),
+            ("SELECT 1 -- it's done;", "SELECT 1", false),
+            ("SELECT 1; /* a;b */ -- c", "SELECT 1", false),
+            ("-- a\nSELECT 1", "-- a\nSELECT 1", false),
+            ("SELECT 1; SELECT 2;", "SELECT 1; SELECT 2", true),
+            ("SELECT ';--' AS \"a;'\"", "SELECT ';--' AS \"a;'\"", false),
+            ("SELECT 'it''s; ok'", "SELECT 'it''s; ok'", false),
+            // A backslash is plain text, except in an E string.
+            (r"SELECT 'C:\'", r"SELECT 'C:\'", false),
+            (r"SELECT DATE'\'", r"SELECT DATE'\'", false),
+            (r"SELECT E'\';' -- x", r"SELECT E'\';'", false),
+            (
+                "SELECT $$a;'$$, $t$b;$$c$t$;",
+                "SELECT $$a;'$$, $t$b;$$c$t$",
+                false,
+            ),
+            ("SELECT $1, a$b$c, $d", "SELECT $1, a$b$c, $d", false),
+            ("SELECT 'é' AS ü", "SELECT 'é' AS ü", false),
+        ] {
+            assert_eq!(
+                scan_sql(sql).expect(sql),
+                SqlScan { body, several },
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_with_an_open_quote_or_comment_is_refused() {
+        for (sql, message) in [
+            ("SELECT 'abc", "quoted text that starts on line 1"),
+            ("SELECT 1,\n \"abc", "quoted name that starts on line 2"),
+            (r"SELECT E'abc\'", "quoted text that starts on line 1"),
+            (r"SELECT E'abc\", "quoted text that starts on line 1"),
+            ("SELECT 1 /* abc", "comment that starts on line 1"),
+            ("SELECT 1 /*/", "comment that starts on line 1"),
+            ("SELECT $$abc$", "dollar-quoted text that starts on line 1"),
+            (
+                "SELECT $a$abc$$",
+                "dollar-quoted text that starts on line 1",
+            ),
+            ("-- only a comment", "empty SQL"),
+            (" ; ", "empty SQL"),
+        ] {
+            let err = scan_sql(sql).expect_err(sql).to_string();
+            assert!(err.contains(message), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn only_duckdb_errors_count_as_error_lines() {
+        assert!(has_error_line("Invalid Input Error: boom"));
+        assert!(has_error_line("note\nBinder Error: no column"));
+        assert!(!has_error_line("WARNING: 1 row has \"Error: x\""));
+        assert!(!has_error_line(""));
+    }
+
+    /// Without DuckDB there is nothing to ask, as in the other session tests.
+    fn have_duckdb() -> bool {
+        Command::new(duckdb_bin()).arg("--version").output().is_ok()
+    }
+
+    #[test]
+    fn a_closing_comment_does_not_hide_the_end_of_the_sql() {
+        if !have_duckdb() {
+            return;
+        }
+        for sql in [
+            "SELECT 7 AS n -- note",
+            "SELECT 7 AS n; -- note;",
+            "SELECT 7 AS n /* ; */",
+        ] {
+            let r = query_json(sql).expect(sql);
+            assert_eq!(r.get(&r.rows[0], "n"), Some("7"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_open_quote_is_an_error_and_the_session_goes_on() {
+        if !have_duckdb() {
+            return;
+        }
+        assert!(query_json("SELECT 'abc").is_err());
+        let r = query_json("SELECT 8 AS n").expect("next query");
+        assert_eq!(r.get(&r.rows[0], "n"), Some("8"));
+    }
+
+    #[test]
+    fn a_value_that_fails_to_convert_is_an_error_and_the_session_goes_on() {
+        if !have_duckdb() {
+            return;
+        }
+        let err = query_json(
+            "SELECT CAST(CASE WHEN i = 150000 THEN 'q' ELSE '1' END AS INT) AS n FROM range(200000) t(i)",
+        )
+        .expect_err("'q' is not a number");
+        assert!(format!("{err:#}").contains("Conversion Error"), "{err:#}");
+        let r = query_json("SELECT 9 AS n").expect("next query");
+        assert_eq!(r.get(&r.rows[0], "n"), Some("9"));
+    }
+
+    #[test]
+    fn an_error_in_any_statement_is_reported() {
+        if !have_duckdb() {
+            return;
+        }
+        for sql in ["SELECT 1 AS n; SELECT nope", "SELECT nope; SELECT 1 AS n"] {
+            let err = query_json(sql).expect_err(sql);
+            assert!(format!("{err:#}").contains("nope"), "{sql}: {err:#}");
+        }
+        let r = query_json("SELECT 1 AS n; SELECT 2 AS n").expect("both run");
+        assert_eq!(r.get(&r.rows[0], "n"), Some("2"));
     }
 
     #[test]
@@ -1683,6 +1959,8 @@ mod tests {
         let r = query_json("SELECT 1 AS b, 'x' AS a LIMIT 0").expect("query");
         assert_eq!(r.columns, ["b", "a"]);
         assert!(r.rows.is_empty());
+        let ended = query_json("SELECT 1 AS b, 'x' AS a LIMIT 0; -- none").expect("query");
+        assert_eq!(ended.columns, r.columns);
         assert!(
             r.types[0].to_ascii_lowercase().contains("int"),
             "b type {}",
