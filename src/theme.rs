@@ -1,11 +1,12 @@
 //! Visual polish: three looks over one shared layout, type scale, and palette.
 //!
-//! The look is picked once at startup from the dev-only `PARQVIEW_LOOK`
-//! environment variable (`a`, `b`, or `c`). Anything else keeps look A.
+//! The theme is a user setting in the View menu, remembered with the other
+//! preferences. `PARQVIEW_THEME` overrides it for one launch, for tests and
+//! screenshots.
 //! Call sites read colors through accessors such as [`accent`], so a look
 //! change never needs a call-site edit.
 
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Stroke, TextStyle, Visuals};
 
@@ -16,17 +17,60 @@ pub enum Look {
     QuietDark,
     /// Light: warm off-white, crisp text, for long reading.
     Light,
-    /// Look C.
+    /// Ink: deep blue-black, warm ivory text, one brass accent.
     Character,
 }
 
+/// Theme for a first launch, and for a saved value that can't be read.
+pub const DEFAULT_LOOK: Look = Look::Character;
+
+/// Every theme, in menu order. Adding a theme is one entry here.
+pub const THEMES: [Look; 3] = [Look::Character, Look::QuietDark, Look::Light];
+
 impl Look {
-    /// Parse `PARQVIEW_LOOK`. Unknown or missing values give look A.
-    pub fn from_env_value(value: Option<&str>) -> Self {
-        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("b" | "light") => Self::Light,
-            Some("c" | "character") => Self::Character,
-            _ => Self::QuietDark,
+    /// Stable id written to storage.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::QuietDark => "quiet-dark",
+            Self::Light => "light",
+            Self::Character => "ink",
+        }
+    }
+
+    /// Name shown in the View menu.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::QuietDark => "Quiet dark",
+            Self::Light => "Light",
+            Self::Character => "Ink",
+        }
+    }
+
+    /// Read a saved or override value. Missing, unreadable, or unknown values
+    /// give [`DEFAULT_LOOK`].
+    pub fn from_saved(value: Option<&str>) -> Self {
+        let Some(v) = value else {
+            return DEFAULT_LOOK;
+        };
+        let v = v.trim().to_ascii_lowercase();
+        THEMES
+            .iter()
+            .copied()
+            .find(|look| look.id() == v)
+            .or(match v.as_str() {
+                "a" => Some(Self::QuietDark),
+                "b" => Some(Self::Light),
+                "c" => Some(Self::Character),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_LOOK)
+    }
+
+    pub fn palette(self) -> Palette {
+        match self {
+            Self::QuietDark => QUIET_DARK,
+            Self::Light => LIGHT,
+            Self::Character => CHARACTER,
         }
     }
 
@@ -63,8 +107,7 @@ pub struct Palette {
     pub accent: Color32,
     pub accent_dim: Color32,
     /// Text drawn on top of `accent`.
-    #[allow(dead_code)]
-    // Palette field kept for the theme and motion branches stacked on this one.
+    #[allow(dead_code)] // Palette field kept for the motion branch stacked on this one.
     pub on_accent: Color32,
     pub ok: Color32,
     pub err: Color32,
@@ -74,14 +117,8 @@ pub struct Palette {
     pub sql_string: Color32,
     pub sql_number: Color32,
     /// Cell tooltip.
-    #[allow(dead_code)]
-    // Palette field kept for the theme and motion branches stacked on this one.
     pub tip_bg: Color32,
-    #[allow(dead_code)]
-    // Palette field kept for the theme and motion branches stacked on this one.
     pub tip_text: Color32,
-    #[allow(dead_code)]
-    // Palette field kept for the theme and motion branches stacked on this one.
     pub tip_hint: Color32,
 }
 
@@ -143,29 +180,56 @@ pub const LIGHT: Palette = Palette {
     tip_hint: rgb(196, 214, 244),
 };
 
-/// Placeholder for look C until it is designed; same colors as A.
-pub const CHARACTER: Palette = QUIET_DARK;
+/// Look C, "Ink": deep blue-black surfaces, warm ivory text, one brass accent.
+/// Reads like a dark notebook for data: cooler than A, warmer text than A.
+pub const CHARACTER: Palette = Palette {
+    look: Look::Character,
+    bg: rgb(17, 22, 31),
+    panel: rgb(22, 28, 39),
+    raised: rgb(32, 40, 54),
+    hover: rgb(42, 52, 68),
+    selected: rgb(52, 48, 36),
+    border: rgb(40, 48, 62),
+    header_bg: rgb(22, 28, 39),
+    stripe: rgb(20, 26, 36),
+    text: rgb(236, 230, 218),
+    muted: rgb(164, 160, 150),
+    header: rgb(244, 238, 226),
+    accent: rgb(214, 170, 96),
+    accent_dim: rgb(160, 126, 70),
+    on_accent: rgb(24, 20, 12),
+    ok: rgb(132, 196, 150),
+    err: rgb(240, 132, 120),
+    bolt: rgb(236, 206, 150),
+    sql_keyword: rgb(222, 180, 110),
+    sql_string: rgb(150, 196, 170),
+    sql_number: rgb(176, 170, 226),
+    tip_bg: rgb(36, 44, 58),
+    tip_text: rgb(240, 236, 228),
+    tip_hint: rgb(222, 190, 130),
+};
 
-static PALETTE: OnceLock<Palette> = OnceLock::new();
+static PALETTE: RwLock<Palette> = RwLock::new(CHARACTER);
 
-/// The active palette. Look A until [`init`] runs.
-pub fn palette() -> &'static Palette {
-    PALETTE.get_or_init(|| QUIET_DARK)
+/// The active palette.
+pub fn palette() -> Palette {
+    *PALETTE.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Pick the look from `PARQVIEW_LOOK`. Call once before the first frame.
-pub fn init() {
-    let value = std::env::var("PARQVIEW_LOOK").ok();
-    let look = Look::from_env_value(value.as_deref());
-    let palette = match look {
-        Look::QuietDark => QUIET_DARK,
-        Look::Light => LIGHT,
-        Look::Character => CHARACTER,
-    };
-    let _ = PALETTE.set(palette);
+/// Switch theme. Takes effect on the next frame.
+pub fn set_look(look: Look) {
+    *PALETTE.write().unwrap_or_else(|e| e.into_inner()) = look.palette();
 }
 
-#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
+/// Startup theme: the saved value, unless `PARQVIEW_THEME` overrides it.
+pub fn startup_look(saved: Option<&str>) -> Look {
+    match std::env::var("PARQVIEW_THEME") {
+        Ok(v) if !v.trim().is_empty() => Look::from_saved(Some(&v)),
+        _ => Look::from_saved(saved),
+    }
+}
+
+#[allow(dead_code)] // Palette accessor kept for the motion branch stacked on this one.
 pub fn look() -> Look {
     palette().look
 }
@@ -179,7 +243,7 @@ pub fn bg_panel() -> Color32 {
 pub fn bg_raised() -> Color32 {
     palette().raised
 }
-#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
+#[allow(dead_code)] // Palette accessor kept for the motion branch stacked on this one.
 pub fn hover() -> Color32 {
     palette().hover
 }
@@ -191,10 +255,6 @@ pub fn border() -> Color32 {
 }
 pub fn header_bg() -> Color32 {
     palette().header_bg
-}
-#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
-pub fn stripe() -> Color32 {
-    palette().stripe
 }
 pub fn text() -> Color32 {
     palette().text
@@ -211,7 +271,7 @@ pub fn accent() -> Color32 {
 pub fn accent_dim() -> Color32 {
     palette().accent_dim
 }
-#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
+#[allow(dead_code)] // Palette accessor kept for the motion branch stacked on this one.
 pub fn on_accent() -> Color32 {
     palette().on_accent
 }
@@ -233,15 +293,12 @@ pub fn sql_string() -> Color32 {
 pub fn sql_number() -> Color32 {
     palette().sql_number
 }
-#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn tip_bg() -> Color32 {
     palette().tip_bg
 }
-#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn tip_text() -> Color32 {
     palette().tip_text
 }
-#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
 pub fn tip_hint() -> Color32 {
     palette().tip_hint
 }
@@ -291,7 +348,10 @@ pub const SIZE_BUTTON: f32 = 13.5;
 pub const SIZE_HEADING: f32 = 17.0;
 
 pub fn apply_theme(ctx: &egui::Context) {
-    install_fonts(ctx);
+    // Fonts are installed once. Reinstalling them on a theme switch dropped the
+    // semibold face and panicked.
+    static FONTS: std::sync::Once = std::sync::Once::new();
+    FONTS.call_once(|| install_fonts(ctx));
     let p = palette();
     let mut style = (*ctx.style()).clone();
     style.text_styles = [
@@ -326,7 +386,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         floating: true,
         ..Default::default()
     };
-    style.visuals = visuals(p);
+    style.visuals = visuals(&p);
     ctx.set_style(style);
 }
 
@@ -375,11 +435,6 @@ pub fn panel_frame() -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(12, 10))
 }
 
-#[allow(dead_code)] // Palette accessor kept for the theme and motion branches stacked on this one.
-pub fn hairline() -> Stroke {
-    Stroke::new(1.0_f32, border())
-}
-
 /// Section title: semibold, in the header color, not the accent.
 pub fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.label(
@@ -413,13 +468,32 @@ mod tests {
     }
 
     #[test]
-    fn look_names_parse_and_default_to_quiet_dark() {
-        assert_eq!(Look::from_env_value(None), Look::QuietDark);
-        assert_eq!(Look::from_env_value(Some("a")), Look::QuietDark);
-        assert_eq!(Look::from_env_value(Some(" B ")), Look::Light);
-        assert_eq!(Look::from_env_value(Some("light")), Look::Light);
-        assert_eq!(Look::from_env_value(Some("c")), Look::Character);
-        assert_eq!(Look::from_env_value(Some("nope")), Look::QuietDark);
+    fn saved_theme_parses_and_falls_back_to_ink() {
+        assert_eq!(Look::from_saved(None), Look::Character);
+        assert_eq!(Look::from_saved(Some("quiet-dark")), Look::QuietDark);
+        assert_eq!(Look::from_saved(Some(" Light ")), Look::Light);
+        assert_eq!(Look::from_saved(Some("ink")), Look::Character);
+        assert_eq!(Look::from_saved(Some("nope")), Look::Character);
+        assert_eq!(Look::from_saved(Some("")), Look::Character);
+        assert_eq!(Look::from_saved(Some("\u{fffd}??")), Look::Character);
+        for look in THEMES {
+            assert_eq!(Look::from_saved(Some(look.id())), look);
+            assert_eq!(look.palette().look, look);
+        }
+        assert_eq!(THEMES.map(Look::name), ["Ink", "Quiet dark", "Light"]);
+    }
+
+    #[test]
+    fn switching_theme_changes_the_active_palette() {
+        set_look(Look::Light);
+        assert_eq!(look(), Look::Light);
+        assert_eq!(bg(), LIGHT.bg);
+        set_look(Look::Character);
+        assert_eq!(text(), CHARACTER.text);
+        set_look(Look::QuietDark);
+        assert_eq!(look(), Look::QuietDark);
+        set_look(DEFAULT_LOOK);
+        assert_eq!(palette().look, DEFAULT_LOOK);
     }
 
     #[test]
@@ -453,7 +527,6 @@ mod tests {
     #[test]
     fn every_ui_character_has_a_glyph_in_its_font_family() {
         let ctx = egui::Context::default();
-        init();
         apply_theme(&ctx);
         let _ = ctx.run(egui::RawInput::default(), |_| {});
         let proportional = FontId::new(SIZE_BODY, FontFamily::Proportional);

@@ -24,6 +24,7 @@ const PREF_HISTORY: &str = "parqview.sql_history";
 const PREF_EDITOR: &str = "parqview.editor_open";
 const PREF_DERIVE: &str = "parqview.derive_columns";
 const PREF_MOTION: &str = "parqview.motion";
+const PREF_THEME: &str = "parqview.theme";
 const HISTORY_CAP: usize = 30;
 /// Height of the SQL bar while the editor is collapsed.
 const SQL_BAR_H: f32 = 40.0;
@@ -107,6 +108,14 @@ pub struct ParqApp {
     show_schema: bool,
     /// Short transitions. Off snaps every gesture. Remembered with the other prefs.
     motion: bool,
+    /// Theme picked in the View menu. Remembered with the other prefs.
+    look: theme::Look,
+    /// Set when the theme changes, so the style is rebuilt on the next frame.
+    theme_dirty: bool,
+    /// Theme to write to storage. Differs from `look` only while `PARQVIEW_THEME` overrides this launch.
+    saved_look: theme::Look,
+    /// Set when the user picks a theme, so it is written to disk at once.
+    theme_save_now: bool,
     /// Time of the last Run click. The bolt and the status flash share it.
     run_at: Option<f64>,
     name_flash: Option<NameFlash>,
@@ -156,6 +165,10 @@ impl Default for ParqApp {
             last_ok: String::new(),
             show_schema: true,
             motion: true,
+            look: theme::DEFAULT_LOOK,
+            theme_dirty: false,
+            saved_look: theme::DEFAULT_LOOK,
+            theme_save_now: false,
             run_at: None,
             name_flash: None,
             tab_at: None,
@@ -171,13 +184,17 @@ impl ParqApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let mut app = Self::default();
-        theme::init();
         theme::apply_theme(&cc.egui_ctx);
         app.theme_applied = true;
 
         if let Some(storage) = cc.storage {
             app.load_prefs(storage);
         }
+        app.saved_look = app.look;
+        app.look =
+            theme::startup_look(cc.storage.and_then(|s| s.get_string(PREF_THEME)).as_deref());
+        theme::set_look(app.look);
+        theme::apply_theme(&cc.egui_ctx);
         app.apply_startup(initial);
         app
     }
@@ -226,6 +243,7 @@ impl ParqApp {
         if let Some(raw) = storage.get_string(PREF_MOTION) {
             self.motion = raw != "0";
         }
+        self.look = theme::Look::from_saved(storage.get_string(PREF_THEME).as_deref());
         if let Some(raw) = storage.get_string(PREF_HISTORY) {
             self.history = history_from_storage(&raw);
         }
@@ -252,6 +270,7 @@ impl ParqApp {
             if self.derive_columns { "1" } else { "0" }.to_string(),
         );
         storage.set_string(PREF_MOTION, if self.motion { "1" } else { "0" }.to_string());
+        storage.set_string(PREF_THEME, self.saved_look.id().to_string());
     }
 
     /// Fill the editor with `SELECT * FROM` this file or folder. Does not run it.
@@ -800,11 +819,20 @@ impl eframe::App for ParqApp {
         self.save_prefs(storage);
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.theme_applied {
-            theme::init();
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !self.theme_applied || self.theme_dirty {
+            theme::set_look(self.look);
             theme::apply_theme(ctx);
             self.theme_applied = true;
+            self.theme_dirty = false;
+        }
+        if self.theme_save_now {
+            // Write now, not on the 30 s autosave or a clean exit, so a kill cannot lose the choice.
+            self.theme_save_now = false;
+            if let Some(storage) = frame.storage_mut() {
+                self.save_prefs(storage);
+                storage.flush();
+            }
         }
         self.poll_jobs();
         self.stamp_motion(ctx);
@@ -851,6 +879,16 @@ impl eframe::App for ParqApp {
                                 .changed()
                             {
                                 self.set_derive_columns(derive_on);
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new("Theme").small().color(theme::text_muted()));
+                            for look in theme::THEMES {
+                                if ui.radio(self.look == look, look.name()).clicked() && self.look != look {
+                                    self.look = look;
+                                    self.saved_look = look;
+                                    self.theme_dirty = true;
+                                    self.theme_save_now = true;
+                                }
                             }
                         })
                         .response
@@ -1516,7 +1554,7 @@ impl eframe::App for ParqApp {
                                     );
                                     ui.painter().rect_filled(full, 0.0, theme::header_bg());
 
-                                    ui.label(
+                                                                        ui.label(
                                         egui::RichText::new("#")
                                             .family(theme::semibold())
                                             .color(theme::text_muted()),
@@ -1837,7 +1875,7 @@ fn sort_mark(keys: &[SortKey], column: &str) -> String {
     let Some(index) = keys.iter().position(|k| k.column == column) else {
         return String::new();
     };
-    let arrow = if keys[index].descending { "v" } else { "^" };
+    let arrow = if keys[index].descending { "▼" } else { "▲" };
     if keys.len() == 1 {
         format!(" {arrow}")
     } else {
@@ -2479,7 +2517,7 @@ fn place_cell_tip(
             ui.set_max_width(420.0);
             let shadow = ui.style().visuals.popup_shadow;
             egui::Frame::new()
-                .fill(egui::Color32::from_rgb(64, 84, 118))
+                .fill(theme::tip_bg())
                 .stroke(egui::Stroke::new(1.0_f32, theme::accent()))
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(8))
@@ -2488,9 +2526,9 @@ fn place_cell_tip(
                     ui.label(
                         egui::RichText::new(body)
                             .monospace()
-                            .color(egui::Color32::from_rgb(248, 250, 255)),
+                            .color(theme::tip_text()),
                     );
-                    ui.label(egui::RichText::new(hint).small().color(theme::bolt()));
+                    ui.label(egui::RichText::new(hint).small().color(theme::tip_hint()));
                 });
         });
 
@@ -3205,7 +3243,7 @@ mod tests {
 
         let desc = next_sort(&[revenue.clone()], "revenue", true);
         assert_eq!(desc, vec![key("revenue", true)]);
-        assert_eq!(sort_mark(&desc, "revenue"), " v");
+        assert_eq!(sort_mark(&desc, "revenue"), " ▼");
         assert_eq!(sort_hover(&[], "revenue"), "Click to sort");
         assert_eq!(sort_hover(&desc, "revenue"), "Click reverses the sort");
         assert_eq!(
@@ -3215,8 +3253,8 @@ mod tests {
 
         let both = next_sort(&desc, "region", true);
         assert_eq!(both, vec![key("revenue", true), key("region", false)]);
-        assert_eq!(sort_mark(&both, "revenue"), " v1");
-        assert_eq!(sort_mark(&both, "region"), " ^2");
+        assert_eq!(sort_mark(&both, "revenue"), " ▼1");
+        assert_eq!(sort_mark(&both, "region"), " ▲2");
         assert_eq!(
             sort_hover(&both, "revenue"),
             "Click sorts by this column only · Shift-click reverses it and keeps the secondary sort"
@@ -3421,5 +3459,42 @@ mod tests {
         assert!(column_right_aligned(&r, 0, Some("DECIMAL(18,4)")));
         assert!(column_right_aligned(&r, 0, None), "plain numeric text");
         assert!(!column_right_aligned(&r, 0, Some("VARCHAR")));
+    }
+    #[test]
+    fn theme_is_saved_loaded_and_falls_back_to_ink() {
+        let mut app = ParqApp::default();
+        assert_eq!(app.look, theme::Look::Character);
+        app.look = theme::Look::Light;
+        app.saved_look = theme::Look::Light;
+        let mut store = MemStore(std::collections::HashMap::new());
+        app.save_prefs(&mut store);
+        let mut restored = ParqApp::default();
+        restored.load_prefs(&store);
+        assert_eq!(restored.look, theme::Look::Light);
+
+        for bad in ["", "solarized", "??"] {
+            let mut bad_store = MemStore(std::collections::HashMap::new());
+            bad_store.set_string(PREF_THEME, bad.into());
+            let mut restored = ParqApp {
+                look: theme::Look::Light,
+                ..Default::default()
+            };
+            restored.load_prefs(&bad_store);
+            assert_eq!(restored.look, theme::Look::Character, "{bad:?}");
+        }
+        // A launch override changes the display but not what gets saved.
+        let overridden = ParqApp {
+            saved_look: theme::Look::Light,
+            look: theme::Look::Character,
+            ..Default::default()
+        };
+        let mut store2 = MemStore(std::collections::HashMap::new());
+        overridden.save_prefs(&mut store2);
+        assert_eq!(store2.get_string(PREF_THEME).as_deref(), Some("light"));
+
+        let empty = MemStore(std::collections::HashMap::new());
+        let mut fresh = ParqApp::default();
+        fresh.load_prefs(&empty);
+        assert_eq!(fresh.look, theme::Look::Character);
     }
 }
