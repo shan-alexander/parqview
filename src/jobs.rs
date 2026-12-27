@@ -150,6 +150,7 @@ fn worker_loop(
         if job.id != ctl.latest() {
             continue;
         }
+        let relation = duck::data_relation();
         let id = job.id;
         duck::set_active_job(Some((ctl.clone(), id)));
         let mut problem = None;
@@ -171,6 +172,8 @@ fn worker_loop(
         };
         duck::set_active_job(None);
         if id != ctl.latest() || output_is_superseded(&output) {
+            // The window still shows the previous file, so `data` must too.
+            duck::restore_data(relation);
             continue;
         }
         if tx.send(JobEvent::Done { id, output }).is_err() {

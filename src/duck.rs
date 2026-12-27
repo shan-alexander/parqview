@@ -269,6 +269,23 @@ pub fn register_data(relation: &str) -> Result<()> {
     Ok(())
 }
 
+/// The relation behind the `data` view on this thread, for [`restore_data`].
+pub fn data_relation() -> Option<String> {
+    DATA_RELATION.with(|slot| slot.borrow().clone())
+}
+
+/// Point `data` back at `relation` after an open that did not finish.
+///
+/// The DuckDB process still holds the unfinished view, so it is dropped. The
+/// next statement starts a new one with `relation` in place.
+pub fn restore_data(relation: Option<String>) {
+    if data_relation() == relation {
+        return;
+    }
+    DATA_RELATION.with(|slot| *slot.borrow_mut() = relation);
+    drop_session();
+}
+
 fn replay_data_view(session: &mut DuckSession) -> Result<()> {
     let Some(relation) = DATA_RELATION.with(|slot| slot.borrow().clone()) else {
         return Ok(());
