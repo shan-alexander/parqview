@@ -439,6 +439,9 @@ impl ParqApp {
         match outcome {
             OpenOutcome::Rejected { message } => {
                 self.describe_after_open = false;
+                // The click highlighted this file, but the grid still shows
+                // the file that is open, if any.
+                self.tree.selected = self.open_path.clone();
                 self.raise_error(message);
             }
             OpenOutcome::Loaded(loaded) => {
@@ -2868,6 +2871,37 @@ mod tests {
             let r = app.result.as_ref().unwrap();
             assert!(!r.columns.is_empty(), "empty columns for {f}");
         }
+    }
+
+    #[test]
+    fn a_rejected_open_highlights_the_file_still_shown() {
+        let mut app = ParqApp::default();
+        app.apply_open(OpenOutcome::Loaded(Box::new(LoadedFile {
+            path: PathBuf::from("good.parquet"),
+            total_rows: Some(1),
+            schema: None,
+            derived: Vec::new(),
+            sql: "SELECT * FROM data LIMIT 100".into(),
+            relation: "'good.parquet'".into(),
+            sheets: Vec::new(),
+            sheet: None,
+            result: Some(tiny_result("n", "1")),
+            status: "opened".into(),
+            error: None,
+        })));
+        app.tree.selected = Some(PathBuf::from("corrupt.parquet"));
+        app.apply_open(OpenOutcome::Rejected {
+            message: "Could not open corrupt.parquet".into(),
+        });
+        assert_eq!(app.tree.selected, Some(PathBuf::from("good.parquet")));
+        assert_eq!(app.open_path, Some(PathBuf::from("good.parquet")));
+
+        app.open_path = None;
+        app.tree.selected = Some(PathBuf::from("corrupt.parquet"));
+        app.apply_open(OpenOutcome::Rejected {
+            message: "Could not open corrupt.parquet".into(),
+        });
+        assert_eq!(app.tree.selected, None);
     }
 
     #[test]

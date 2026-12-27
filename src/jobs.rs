@@ -283,7 +283,7 @@ pub fn open_file(
             Ok(loaded) => (loaded.relation, loaded.sheets, Some(loaded.sheet)),
             Err(e) => {
                 return OpenOutcome::Rejected {
-                    message: e.to_string(),
+                    message: open_failed_message(&path, &format!("{e:#}")),
                 };
             }
         }
@@ -298,9 +298,16 @@ pub fn open_file(
         };
         let relation = match describe::register_relation(&relation) {
             Ok(sql) => sql,
-            Err(e) => {
+            Err(e) if duck::is_superseded(&e) => {
                 error = Some(format!("open: {e:#}"));
                 relation
+            }
+            Err(e) => {
+                // The view still points at the previous file, so stop here
+                // instead of showing that file's rows under this name.
+                return OpenOutcome::Rejected {
+                    message: open_failed_message(&path, &format!("{e:#}")),
+                };
             }
         };
         (relation, Vec::new(), None)
@@ -376,6 +383,39 @@ pub fn open_file(
         status,
         error,
     }))
+}
+
+/// Why `path` could not be opened: the file name, then DuckDB's reason.
+///
+/// A failed extension download also says which extension is missing and how
+/// to install it, because DuckDB's own text only names the download URL.
+fn open_failed_message(path: &Path, detail: &str) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("this file");
+    let detail = detail.trim();
+    if let Some(ext) = missing_download(detail) {
+        let install = if ext == "nanoarrow" {
+            "INSTALL nanoarrow FROM community;"
+        } else {
+            "INSTALL excel;"
+        };
+        return format!(
+            "Could not open {name}: the DuckDB extension \"{ext}\" is not installed and could not be downloaded.\n\
+             Check the internet connection, or run `{install}` once in the DuckDB CLI while online.\n\n{detail}"
+        );
+    }
+    format!("Could not open {name}: {detail}")
+}
+
+/// The extension named by a DuckDB "Failed to download extension" error.
+fn missing_download(detail: &str) -> Option<&str> {
+    const MARK: &str = "Failed to download extension \"";
+    let start = detail.find(MARK)? + MARK.len();
+    let rest = &detail[start..];
+    let end = rest.find('"')?;
+    (end > 0).then(|| &rest[..end])
 }
 
 pub fn run_sql(sql: &str) -> Result<QueryResult, String> {
@@ -681,5 +721,84 @@ mod tests {
                 sql: format!("SELECT {id}"),
             },
         }
+    }
+
+    #[test]
+    fn open_failure_messages_name_the_file_and_the_reason() {
+        let path = Path::new("/data/broken.parquet");
+        assert_eq!(
+            open_failed_message(path, "Invalid Input Error: No magic bytes found at end of file 'broken.parquet'\n"),
+            "Could not open broken.parquet: Invalid Input Error: No magic bytes found at end of file 'broken.parquet'"
+        );
+        let download = "IO Error: Failed to download extension \"nanoarrow\" at URL \"http://community-extensions.duckdb.org/v2.0.1/linux_amd64/nanoarrow.duckdb_extension.gz\"\n\nCandidate extensions: \"avro\"";
+        let message = open_failed_message(Path::new("/data/events.arrow"), download);
+        assert!(
+            message.starts_with(
+                "Could not open events.arrow: the DuckDB extension \"nanoarrow\" is not installed"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("INSTALL nanoarrow FROM community;"),
+            "{message}"
+        );
+        assert!(message.ends_with(download), "{message}");
+        let excel = open_failed_message(
+            Path::new("/data/book.xlsx"),
+            "reading sheet Sheet1: IO Error: Failed to download extension \"excel\" at URL \"x\"",
+        );
+        assert!(
+            excel.contains("extension \"excel\"") && excel.contains("`INSTALL excel;`"),
+            "{excel}"
+        );
+        assert_eq!(missing_download("Failed to download extension \"\""), None);
+        assert_eq!(missing_download("no download here"), None);
+    }
+
+    #[test]
+    fn a_corrupt_file_is_rejected_and_leaves_the_previous_file_in_data() {
+        if !duckdb_ready() {
+            return;
+        }
+        let dir = temp_dir();
+        let good = dir.join("good.parquet");
+        write_parquet(&good, "SELECT i AS id FROM range(100) t(i)");
+        let corrupt = dir.join("corrupt.parquet");
+        std::fs::write(&corrupt, b"this is not a parquet file").unwrap();
+        let empty = dir.join("empty.parquet");
+        std::fs::write(&empty, b"").unwrap();
+
+        // Nothing open before: the reason is the file, not a missing view.
+        duck::restore_data(None);
+        for bad in [&corrupt, &empty] {
+            match open_file(bad.clone(), 10, false, None) {
+                OpenOutcome::Rejected { message } => {
+                    let name = bad.file_name().unwrap().to_str().unwrap();
+                    assert!(
+                        message.starts_with(&format!("Could not open {name}: ")),
+                        "{message}"
+                    );
+                    assert!(!message.contains("does not exist"), "{message}");
+                }
+                OpenOutcome::Loaded(loaded) => panic!("corrupt file loaded: {loaded:?}"),
+            }
+        }
+
+        match open_file(good.clone(), 10, false, None) {
+            OpenOutcome::Loaded(loaded) => assert!(loaded.error.is_none(), "{:?}", loaded.error),
+            OpenOutcome::Rejected { message } => panic!("{message}"),
+        }
+        match open_file(corrupt.clone(), 10, false, None) {
+            OpenOutcome::Rejected { message } => {
+                assert!(message.contains("corrupt.parquet"), "{message}");
+                assert!(message.contains("magic bytes"), "{message}");
+            }
+            OpenOutcome::Loaded(loaded) => panic!("corrupt file loaded: {loaded:?}"),
+        }
+        assert_eq!(
+            duck::count_relation("data").expect("previous view stays"),
+            100
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
