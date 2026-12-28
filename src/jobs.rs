@@ -292,7 +292,7 @@ pub fn open_file(
             Ok(sql) => sql,
             Err(e) => {
                 return OpenOutcome::Rejected {
-                    message: e.to_string(),
+                    message: open_failed_message(&path, &format!("{e:#}")),
                 };
             }
         };
@@ -389,7 +389,7 @@ pub fn open_file(
 ///
 /// A failed extension download also says which extension is missing and how
 /// to install it, because DuckDB's own text only names the download URL.
-fn open_failed_message(path: &Path, detail: &str) -> String {
+pub(crate) fn open_failed_message(path: &Path, detail: &str) -> String {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -753,6 +753,24 @@ mod tests {
         );
         assert_eq!(missing_download("Failed to download extension \"\""), None);
         assert_eq!(missing_download("no download here"), None);
+    }
+
+    #[test]
+    fn folder_rejections_name_the_folder() {
+        // Folder layout errors come from relation_sql before DuckDB runs, so
+        // this test needs no DuckDB.
+        let dir = temp_dir();
+        let mixed = dir.join("mixed folder");
+        std::fs::create_dir(&mixed).unwrap();
+        std::fs::write(mixed.join("a.parquet"), b"").unwrap();
+        std::fs::write(mixed.join("b.csv"), "id\n").unwrap();
+        match open_file(mixed, 10, false, None) {
+            OpenOutcome::Rejected { message } => assert_eq!(
+                message,
+                "Could not open mixed folder: folder mixes parquet and csv files"
+            ),
+            OpenOutcome::Loaded(loaded) => panic!("mixed folder loaded: {loaded:?}"),
+        }
     }
 
     #[test]

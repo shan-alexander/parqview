@@ -290,7 +290,7 @@ impl ParqApp {
             match crate::describe::relation_for(path, None) {
                 Ok(sql) => sql,
                 Err(e) => {
-                    self.fail_now(e.to_string());
+                    self.fail_now(crate::jobs::open_failed_message(path, &format!("{e:#}")));
                     return;
                 }
             }
