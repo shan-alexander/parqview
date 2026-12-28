@@ -872,7 +872,22 @@ fn delimited_glob(dir: &Path, ext: &str, recursive: bool) -> String {
 }
 
 fn sql_glob(dir: &Path, pattern: &str) -> String {
-    let mut text = duck::duckdb_path(dir);
+    // The folder path is literal text, but DuckDB reads it as a glob pattern.
+    // `*`, `?` and `[` in a folder name act as wildcards, so `sales*`
+    // would also read `sales-2024`, and `run[1]` would match no file at all.
+    // Each one is wrapped in a character class so it only matches itself.
+    // `]` outside a class is already literal.
+    let mut text = String::new();
+    for ch in duck::duckdb_path(dir).chars() {
+        match ch {
+            '*' | '?' | '[' => {
+                text.push('[');
+                text.push(ch);
+                text.push(']');
+            }
+            _ => text.push(ch),
+        }
+    }
     if !text.ends_with('/') {
         text.push('/');
     }
@@ -1468,5 +1483,69 @@ mod tests {
             "write arrow: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn folder_glob_treats_the_folder_name_as_literal_text() {
+        let sql = sql_glob(Path::new("/data/sales*"), "*.parquet");
+        assert!(sql.ends_with("/data/sales[*]/*.parquet"), "{sql}");
+        let sql = sql_glob(Path::new("/data/run[1]?"), "**/*.csv");
+        assert!(sql.ends_with("/data/run[[]1][?]/**/*.csv"), "{sql}");
+        let sql = sql_glob(Path::new("/data/it's [a]"), "*.parquet");
+        assert!(sql.ends_with("/data/it''s [[]a]/*.parquet"), "{sql}");
+        let sql = sql_glob(Path::new("/data/plain"), "*.parquet");
+        assert!(sql.ends_with("/data/plain/*.parquet"), "{sql}");
+    }
+
+    #[test]
+    fn folders_named_with_glob_characters_open_only_their_own_files() {
+        if !duckdb_ready() {
+            return;
+        }
+        let root = temp_workspace();
+        // `*` and `?` in the name would also match the sibling folder;
+        // `[` would match no file.
+        for (name, sibling, value) in [
+            ("sales*", "sales-2024", 1),
+            ("q?x", "qzx", 3),
+            ("run[1]", "run1", 5),
+        ] {
+            let dir = root.0.join(name);
+            write_parquet(&dir.join("a.parquet"), &format!("SELECT {value} AS v"));
+            write_parquet(
+                &root.0.join(sibling).join("b.parquet"),
+                &format!("SELECT {} AS v", value + 1),
+            );
+            let relation = relation_sql(&dir).expect("folder relation");
+            let rows = duck::query_json(&format!("SELECT v FROM {relation} ORDER BY v"))
+                .unwrap_or_else(|e| panic!("{name}: {e:#}\n{relation}"));
+            let values: Vec<_> = rows
+                .rows
+                .iter()
+                .map(|row| rows.get(row, "v").unwrap_or("").to_string())
+                .collect();
+            assert_eq!(values, vec![value.to_string()], "{name}: {relation}");
+        }
+
+        // A nested hive layout under a folder whose name has `*`.
+        let hive = root.0.join("lake*");
+        write_parquet(&hive.join("part=a").join("x.parquet"), "SELECT 7 AS v");
+        write_parquet(
+            &root.0.join("lake-other").join("part=b").join("y.parquet"),
+            "SELECT 8 AS v",
+        );
+        let relation = relation_sql(&hive).expect("hive relation");
+        let rows = duck::query_json(&format!("SELECT v FROM {relation}")).expect("hive query");
+        assert_eq!(rows.rows.len(), 1, "{relation}");
+        assert_eq!(rows.get(&rows.rows[0], "v"), Some("7"));
+
+        // CSV folders too.
+        let csv = root.0.join("csv[a]");
+        std::fs::create_dir_all(&csv).unwrap();
+        std::fs::write(csv.join("a.csv"), "id\n1\n").unwrap();
+        let relation = relation_sql(&csv).expect("csv folder");
+        let rows = duck::query_json(&format!("SELECT id FROM {relation}"))
+            .unwrap_or_else(|e| panic!("csv[a]: {e:#}\n{relation}"));
+        assert_eq!(rows.rows.len(), 1);
     }
 }
