@@ -2931,12 +2931,7 @@ mod tests {
 
     #[test]
     fn query_runs_without_blocking_the_caller() {
-        let probe = std::process::Command::new("duckdb")
-            .arg("--version")
-            .output();
-        if probe.is_err() {
-            return;
-        }
+        crate::duck::require_duckdb();
         let mut app = ParqApp::default();
         app.sql = "SELECT 7 AS n".into();
         app.run_sql();
@@ -2960,13 +2955,7 @@ mod tests {
 
     #[test]
     fn stopping_an_open_keeps_the_previous_file_and_its_data() {
-        if std::process::Command::new(crate::duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        crate::duck::require_duckdb();
         let dir =
             TempDir(std::env::temp_dir().join(format!("parqview-stop-{}", std::process::id())));
         std::fs::create_dir_all(&dir.0).unwrap();

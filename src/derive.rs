@@ -382,11 +382,7 @@ mod tests {
              4,€10,\"4,000\"\n\
              5,$5,\"5,000\"\n",
         );
-        if std::process::Command::new(crate::duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if !crate::duck::require_duckdb() {
             let _ = std::fs::remove_file(&path);
             return;
         }
