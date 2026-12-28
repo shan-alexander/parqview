@@ -88,6 +88,8 @@ pub struct ParqApp {
     screen: Screen,
     /// Job id the status bar is waiting on. Older results are ignored.
     inflight: Option<u64>,
+    /// File the in-flight job is opening, if that job is an open.
+    opening: Option<PathBuf>,
     runtime: Runtime,
     preview_limit: u64,
     /// `total_rows` counts the open file. Show it beside the grid only for that preview.
@@ -158,6 +160,7 @@ impl Default for ParqApp {
             editor_open: false,
             screen: Screen::Idle,
             inflight: None,
+            opening: None,
             runtime: Runtime::spawn(),
             preview_limit: 100,
             show_file_total: false,
@@ -732,6 +735,10 @@ impl ParqApp {
     }
 
     fn start_job(&mut self, kind: JobKind) {
+        self.opening = match &kind {
+            JobKind::Open { path, .. } => Some(path.clone()),
+            JobKind::Sql { .. } | JobKind::Describe { .. } => None,
+        };
         let (id, label) = self.runtime.submit(kind);
         self.inflight = Some(id);
         self.error_banner = None;
@@ -756,6 +763,13 @@ impl ParqApp {
         self.runtime.cancel();
         self.inflight = None;
         self.describe_after_open = false;
+        // The click highlighted the file being opened, but the grid still
+        // shows the file that is open, if any.
+        if let Some(path) = self.opening.take() {
+            if self.tree.selected.as_ref() == Some(&path) {
+                self.tree.selected = self.open_path.clone();
+            }
+        }
         self.screen = Screen::Ready {
             status: "stopped".into(),
         };
@@ -2988,6 +3002,44 @@ mod tests {
             app.wait_until_settled();
             assert_eq!(word(&app).as_deref(), Some("small"), "after {wait} ms");
         }
+    }
+
+    #[test]
+    fn stopping_an_open_highlights_the_file_still_shown() {
+        if std::process::Command::new(crate::duck::duckdb_bin())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("parqview-stop-sel-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let small = dir.0.join("small.csv");
+        std::fs::write(&small, "word\nsmall\n").unwrap();
+        let big = dir.0.join("big.json");
+        let line = format!("{{\"word\":\"big\",\"pad\":\"{}\"}}\n", "x".repeat(400));
+        std::fs::write(&big, line.repeat(200_000)).unwrap();
+
+        let mut app = ParqApp::default();
+        app.open_data_file(small.clone());
+        app.wait_until_settled();
+        assert_eq!(app.tree.selected, Some(small.clone()));
+        let mut stopped = 0;
+
+        for wait in [0, 40, 80, 120, 160, 200, 240, 280] {
+            app.open_data_file(big.clone());
+            std::thread::sleep(Duration::from_millis(wait));
+            app.stop_job();
+            if app.open_path.as_ref() == Some(&big) {
+                break; // This machine finished the open before the stop.
+            }
+            assert_eq!(app.open_path, Some(small.clone()));
+            assert_eq!(app.tree.selected, Some(small.clone()), "after {wait} ms");
+            stopped += 1;
+        }
+        assert!(stopped > 0, "no open was stopped before it finished");
     }
 
     #[test]
