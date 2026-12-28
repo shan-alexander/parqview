@@ -508,13 +508,7 @@ mod tests {
 
     #[test]
     fn a_table_sheet_keeps_headers_and_a_title_sheet_stays_a_grid() {
-        if std::process::Command::new(duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        duck::require_duckdb();
         let path = std::env::temp_dir().join(format!(
             "parqview-xlsx-read-{}-{}.xlsx",
             std::process::id(),

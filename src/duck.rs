@@ -1538,6 +1538,21 @@ fn reap_cancelled(child: Option<Child>) {
     }
 }
 
+/// Panics when the DuckDB CLI (`DUCKDB_BIN`, or `duckdb` on `PATH`) cannot be
+/// started, so a test that needs DuckDB fails instead of passing silently.
+#[cfg(test)]
+pub(crate) fn require_duckdb() -> bool {
+    let bin = duckdb_bin();
+    if Command::new(&bin).arg("--version").output().is_err() {
+        panic!(
+            "DuckDB CLI `{}` could not be started; this test needs it. \
+             Install duckdb or set DUCKDB_BIN.",
+            bin.display()
+        );
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1691,10 +1706,7 @@ mod tests {
 
     #[test]
     fn interruptible_path_reads_large_stdout() {
-        let probe = Command::new(duckdb_bin()).arg("--version").output();
-        if probe.is_err() {
-            return;
-        }
+        require_duckdb();
         let ctl = JobControl::new();
         ctl.set_latest(7);
         set_active_job(Some((ctl, 7)));
@@ -1891,9 +1903,12 @@ mod tests {
         assert!(!has_error_line(""));
     }
 
-    /// Without DuckDB there is nothing to ask, as in the other session tests.
+    /// Fails the test when the DuckDB CLI cannot be started.
+    ///
+    /// Tests that need DuckDB used to return early here, so `cargo test`
+    /// reported them as passed when they had checked nothing.
     fn have_duckdb() -> bool {
-        Command::new(duckdb_bin()).arg("--version").output().is_ok()
+        require_duckdb()
     }
 
     #[test]
@@ -2003,13 +2018,7 @@ mod tests {
 
     #[test]
     fn session_keeps_a_view_across_queries() {
-        if Command::new(duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        require_duckdb();
         let name = format!("pv_probe_{}", std::process::id());
         query_json(&format!("CREATE OR REPLACE VIEW {name} AS SELECT 42 AS n"))
             .expect("create view");
@@ -2026,13 +2035,7 @@ mod tests {
 
     #[test]
     fn data_view_is_restored_after_restart() {
-        if Command::new(duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        require_duckdb();
         register_data("(SELECT 9 AS n)").expect("register");
         drop_session();
         let r = query_json("SELECT n FROM data").expect("restored view");
@@ -2041,13 +2044,7 @@ mod tests {
 
     #[test]
     fn session_restarts_after_the_process_dies() {
-        if Command::new(duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        require_duckdb();
         let name = format!("pv_dead_{}", std::process::id());
         query_json(&format!("CREATE OR REPLACE VIEW {name} AS SELECT 1 AS n")).expect("create");
         drop_session();
@@ -2059,13 +2056,7 @@ mod tests {
 
     #[test]
     fn session_query_can_be_cancelled() {
-        if Command::new(duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        require_duckdb();
         query_json("SELECT 1").expect("warm session");
         let ctl = JobControl::new();
         ctl.set_latest(1);
@@ -2219,13 +2210,7 @@ mod tests {
 
     #[test]
     fn empty_result_keeps_describe_order_and_types() {
-        if Command::new(duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        require_duckdb();
         let r = query_json("SELECT 1 AS b, 'x' AS a LIMIT 0").expect("query");
         assert_eq!(r.columns, ["b", "a"]);
         assert!(r.rows.is_empty());
@@ -2294,13 +2279,7 @@ mod tests {
 
     #[test]
     fn a_left_join_shows_both_keys_under_names_a_sort_can_use() {
-        if Command::new(duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        require_duckdb();
         let join = "SELECT a.id, b.id FROM (VALUES (1), (2)) a(id) \
                     LEFT JOIN (VALUES (2)) b(id) ON a.id = b.id";
         let r = query_json(&format!("{join} ORDER BY a.id")).expect("join");
@@ -2322,13 +2301,7 @@ mod tests {
 
     #[test]
     fn duckdb_json_mode_nan_round_trips() {
-        if Command::new(duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        require_duckdb();
         let r = query_json(
             "SELECT 'NaN'::DOUBLE AS nan, 'Infinity'::DOUBLE AS pos, '-Infinity'::DOUBLE AS neg, 1.25::DOUBLE AS ok, 'NaN' AS text",
         )
@@ -2357,14 +2330,10 @@ mod tests {
         let path = std::path::Path::new(
             r"F:\quantsys_lake\gold\bars\symbol=AAPL\timeframe=5m\obt.parquet",
         );
-        if !path.is_file()
-            || Command::new(duckdb_bin())
-                .arg("--version")
-                .output()
-                .is_err()
-        {
+        if !path.is_file() {
             return;
         }
+        require_duckdb();
         let sql = format!("SELECT * FROM {} LIMIT 100", path_sql(path));
         let r = query_json(&sql).expect("AAPL 5m preview");
         assert_eq!(r.rows.len(), 100, "rows {}", r.rows.len());

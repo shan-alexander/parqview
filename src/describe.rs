@@ -1010,11 +1010,7 @@ mod tests {
              5,\"$50\"\n",
         )
         .unwrap();
-        if std::process::Command::new(duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if !duck::require_duckdb() {
             let _ = std::fs::remove_file(&path);
             return;
         }
@@ -1283,13 +1279,7 @@ mod tests {
 
     #[test]
     fn csv_folder_glob_counts_every_file() {
-        if std::process::Command::new(duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        duck::require_duckdb();
         let dir = temp_workspace();
         std::fs::write(dir.0.join("a.csv"), "id\n1\n").unwrap();
         std::fs::write(dir.0.join("b.csv"), "id\n2\n").unwrap();
@@ -1299,11 +1289,9 @@ mod tests {
         assert_eq!(counted.get(&counted.rows[0], "n"), Some("2"));
     }
 
+    /// Fails the test when the DuckDB CLI cannot be started.
     fn duckdb_ready() -> bool {
-        std::process::Command::new(duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_ok()
+        duck::require_duckdb()
     }
 
     fn write_parquet(path: &std::path::Path, select_sql: &str) {

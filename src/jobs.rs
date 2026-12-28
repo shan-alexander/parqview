@@ -501,12 +501,7 @@ mod tests {
 
     #[test]
     fn worker_runs_sql_and_keeps_the_later_submit() {
-        let probe = std::process::Command::new(duck::duckdb_bin())
-            .arg("--version")
-            .output();
-        if probe.is_err() {
-            return;
-        }
+        duck::require_duckdb();
         let mut rt = Runtime::spawn();
         let (first, _) = rt.submit(JobKind::Sql {
             sql: "SELECT 1 AS n".into(),
@@ -550,13 +545,7 @@ mod tests {
 
     #[test]
     fn opening_without_derive_skips_the_currency_scan() {
-        if std::process::Command::new(duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        duck::require_duckdb();
         let path = std::env::temp_dir().join(format!(
             "parqview-open-derive-{}-{}.csv",
             std::process::id(),
@@ -597,11 +586,9 @@ mod tests {
         }
     }
 
+    /// Fails the test when the DuckDB CLI cannot be started.
     fn duckdb_ready() -> bool {
-        std::process::Command::new(duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_ok()
+        duck::require_duckdb()
     }
 
     fn write_parquet(path: &std::path::Path, select_sql: &str) {
