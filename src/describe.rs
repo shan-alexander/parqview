@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::book;
 use crate::derive::{self, DerivedCol};
-use crate::duck::{self, path_sql, Cell, QueryResult};
+use crate::duck::{self, read_path_sql, Cell, QueryResult};
 
 #[derive(Debug, Clone)]
 struct ColMeta {
@@ -494,7 +494,7 @@ pub fn relation_for(path: &Path, sheet: Option<&str>) -> Result<String> {
 }
 
 fn file_relation(path: &Path, sheet: Option<&str>) -> Result<String> {
-    let p = path_sql(path);
+    let p = read_path_sql(path);
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -872,22 +872,8 @@ fn delimited_glob(dir: &Path, ext: &str, recursive: bool) -> String {
 }
 
 fn sql_glob(dir: &Path, pattern: &str) -> String {
-    // The folder path is literal text, but DuckDB reads it as a glob pattern.
-    // `*`, `?` and `[` in a folder name act as wildcards, so `sales*`
-    // would also read `sales-2024`, and `run[1]` would match no file at all.
-    // Each one is wrapped in a character class so it only matches itself.
-    // `]` outside a class is already literal.
-    let mut text = String::new();
-    for ch in duck::duckdb_path(dir).chars() {
-        match ch {
-            '*' | '?' | '[' => {
-                text.push('[');
-                text.push(ch);
-                text.push(']');
-            }
-            _ => text.push(ch),
-        }
-    }
+    // The folder path is literal text; only `pattern` is a glob.
+    let mut text = duck::literal_glob(dir);
     if !text.ends_with('/') {
         text.push('/');
     }
@@ -1535,5 +1521,130 @@ mod tests {
         let rows = duck::query_json(&format!("SELECT id FROM {relation}"))
             .unwrap_or_else(|e| panic!("csv[a]: {e:#}\n{relation}"));
         assert_eq!(rows.rows.len(), 1);
+    }
+
+    #[test]
+    fn single_files_with_glob_characters_open_only_the_chosen_file() {
+        duck::require_duckdb();
+        let root = temp_workspace();
+        let formats = [
+            ("parquet", "FORMAT parquet"),
+            ("csv", "FORMAT csv, HEADER"),
+            ("tsv", ""),
+            ("json", "FORMAT json"),
+            ("jsonl", "FORMAT json"),
+            ("ndjson", "FORMAT json"),
+            ("xlsx", "FORMAT xlsx, HEADER true"),
+            ("arrow", "FORMAT arrow"),
+            ("feather", "FORMAT arrow"),
+        ];
+        let mut sql = String::from("LOAD excel; LOAD nanoarrow;");
+        for (ext, options) in formats {
+            for value in ["chosen", "other"] {
+                if ext != "tsv" {
+                    let dest = duck::path_sql(&root.0.join(format!("seed-{value}.{ext}")));
+                    sql.push_str(&format!(
+                        "COPY (SELECT '{value}' AS v) TO {dest} ({options});"
+                    ));
+                } else {
+                    std::fs::write(
+                        root.0.join(format!("seed-{value}.tsv")),
+                        format!("v\tid\n{value}\t1\n"),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let out = std::process::Command::new(duck::duckdb_bin())
+            .arg("-c")
+            .arg(&sql)
+            .output()
+            .expect("spawn duckdb");
+        assert!(
+            out.status.success(),
+            "write files: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // (chosen file, a different file that the unescaped name also matches)
+        let mut cases = vec![
+            ("run[1]", "run1"),
+            ("parent[1]/a", "parent1/a"),
+            ("it's ]", "it's plain"),
+        ];
+        if cfg!(unix) {
+            cases.push(("sales*", "sales-2024"));
+            cases.push(("q?x", "qzx"));
+        }
+
+        let mut failures = Vec::new();
+        for (ext, _) in formats {
+            for (chosen, other) in &cases {
+                for (name, value) in [(*chosen, "chosen"), (*other, "other")] {
+                    let path = root.0.join(format!("{name}.{ext}"));
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::copy(root.0.join(format!("seed-{value}.{ext}")), path).unwrap();
+                }
+            }
+        }
+        for (ext, _) in formats {
+            for (chosen, _) in &cases {
+                // Every format with brackets in the file name and in a parent
+                // folder; the other characters on the most common formats.
+                let common = matches!(ext, "parquet" | "csv");
+                if !common && !chosen.contains('[') {
+                    continue;
+                }
+                let path = root.0.join(format!("{chosen}.{ext}"));
+                match crate::jobs::open_file(path.clone(), 20, false, None) {
+                    crate::jobs::OpenOutcome::Rejected { message } => {
+                        failures.push(format!("{}: {message}", path.display()));
+                    }
+                    crate::jobs::OpenOutcome::Loaded(loaded) => {
+                        let values: Vec<&str> = loaded
+                            .result
+                            .as_ref()
+                            .map(|r| {
+                                r.rows
+                                    .iter()
+                                    .map(|row| r.get(row, "v").unwrap_or(""))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if loaded.error.is_some()
+                            || loaded.total_rows != Some(1)
+                            || values != ["chosen"]
+                        {
+                            failures.push(format!(
+                                "{}: got {values:?} (rows {:?}, error {:?}); {}",
+                                path.display(),
+                                loaded.total_rows,
+                                loaded.error,
+                                loaded.relation
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // The grid fallback for a workbook reads the same file.
+        let workbook = root.0.join("run[1].xlsx");
+        let book = book::Workbook::open(&workbook).unwrap();
+        let grid = book.grid_sql(&workbook, "Sheet1");
+        match duck::query_json(&format!("SELECT A FROM {grid}")) {
+            Ok(rows) => {
+                let values: Vec<&str> = rows
+                    .rows
+                    .iter()
+                    .map(|row| rows.get(row, "A").unwrap_or(""))
+                    .collect();
+                if values != ["v", "chosen"] {
+                    failures.push(format!("{grid}: {values:?}"));
+                }
+            }
+            Err(e) => failures.push(format!("{grid}: {e:#}")),
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

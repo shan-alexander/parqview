@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use zip::ZipArchive;
 
-use crate::duck::{self, path_sql};
+use crate::duck::{self, read_path_sql};
 
 /// A used range wider than this is clipped. Excel's dimension can name every
 /// column on the sheet, and a grid that wide is not a table preview.
@@ -89,7 +89,7 @@ impl Workbook {
     pub fn table_sql(&self, path: &Path, sheet: &str) -> String {
         format!(
             "read_xlsx({}, sheet := {}, header := true)",
-            path_sql(path),
+            read_path_sql(path),
             sql_quote(sheet)
         )
     }
@@ -103,7 +103,7 @@ impl Workbook {
         let range = format!("A1:{}{rows}", col_letters(cols));
         format!(
             "read_xlsx({}, sheet := {}, header := false, all_varchar := true, stop_at_empty := false, empty_as_varchar := true, range := '{}')",
-            path_sql(path),
+            read_path_sql(path),
             sql_quote(sheet),
             range
         )
