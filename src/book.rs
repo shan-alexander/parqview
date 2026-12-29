@@ -170,10 +170,10 @@ fn read_zip_text<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -
 fn sheet_entries(workbook_xml: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for tag in xml_tags(workbook_xml, "sheet") {
-        let Some(name) = attr_value(&tag, "name") else {
+        let Some(name) = attr_value(tag, "name") else {
             continue;
         };
-        let rid = attr_value(&tag, "r:id").unwrap_or_default();
+        let rid = attr_value(tag, "r:id").unwrap_or_default();
         if !name.is_empty() {
             out.push((name, rid));
         }
@@ -184,10 +184,10 @@ fn sheet_entries(workbook_xml: &str) -> Vec<(String, String)> {
 fn relationship_targets(rels_xml: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
     for tag in xml_tags(rels_xml, "Relationship") {
-        let Some(id) = attr_value(&tag, "Id") else {
+        let Some(id) = attr_value(tag, "Id") else {
             continue;
         };
-        let Some(target) = attr_value(&tag, "Target") else {
+        let Some(target) = attr_value(tag, "Target") else {
             continue;
         };
         out.insert(id, zip_target(&target));

@@ -1,9 +1,11 @@
 //! Ethereal derived columns: currency parsing + string-numeric casts.
 
+#[cfg(test)]
 use std::path::Path;
 
 use anyhow::Result;
 
+#[cfg(test)]
 use crate::describe::relation_sql;
 use crate::duck;
 
@@ -28,6 +30,7 @@ pub struct DerivedCol {
 }
 
 /// Detect varchar columns that are currency or string-numerics; return derived specs.
+#[cfg(test)]
 pub fn detect_derived(path: &Path) -> Result<Vec<DerivedCol>> {
     let base = relation_sql(path)?;
     let columns = list_columns(&base)?;
@@ -46,7 +49,7 @@ pub fn detect_derived_from(base: &str, columns: &[(String, String)]) -> Result<V
 
     // One statement, one scan plan per column inside it. Avoids a DuckDB
     // process per varchar column.
-    let r = duck::query_json(&sample_classification_sql(&base, &cols))?;
+    let r = duck::query_json(&sample_classification_sql(base, &cols))?;
     for col in &cols {
         let Some(row) = r
             .rows
@@ -347,6 +350,7 @@ fn sanitize_ident(name: &str) -> String {
 }
 
 /// Public helper for tests / preview SELECT list.
+#[cfg(test)]
 pub fn select_star_with_derived(path: &Path, derived: &[DerivedCol], limit: u64) -> Result<String> {
     Ok(select_star_from(&relation_sql(path)?, derived, limit))
 }
