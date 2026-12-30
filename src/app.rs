@@ -2995,13 +2995,7 @@ mod tests {
 
     #[test]
     fn stopping_an_open_highlights_the_file_still_shown() {
-        if std::process::Command::new(crate::duck::duckdb_bin())
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        crate::duck::require_duckdb();
         let dir =
             TempDir(std::env::temp_dir().join(format!("parqview-stop-sel-{}", std::process::id())));
         std::fs::create_dir_all(&dir.0).unwrap();
