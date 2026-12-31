@@ -1478,12 +1478,13 @@ mod tests {
         }
         let root = temp_workspace();
         // `*` and `?` in the name would also match the sibling folder;
-        // `[` would match no file.
-        for (name, sibling, value) in [
-            ("sales*", "sales-2024", 1),
-            ("q?x", "qzx", 3),
-            ("run[1]", "run1", 5),
-        ] {
+        // `[` would match no file. `*` and `?` are not legal Windows names.
+        let mut cases = vec![("run[1]", "run1", 5)];
+        if cfg!(unix) {
+            cases.push(("sales*", "sales-2024", 1));
+            cases.push(("q?x", "qzx", 3));
+        }
+        for (name, sibling, value) in cases {
             let dir = root.0.join(name);
             write_parquet(&dir.join("a.parquet"), &format!("SELECT {value} AS v"));
             write_parquet(
@@ -1502,16 +1503,18 @@ mod tests {
         }
 
         // A nested hive layout under a folder whose name has `*`.
-        let hive = root.0.join("lake*");
-        write_parquet(&hive.join("part=a").join("x.parquet"), "SELECT 7 AS v");
-        write_parquet(
-            &root.0.join("lake-other").join("part=b").join("y.parquet"),
-            "SELECT 8 AS v",
-        );
-        let relation = relation_sql(&hive).expect("hive relation");
-        let rows = duck::query_json(&format!("SELECT v FROM {relation}")).expect("hive query");
-        assert_eq!(rows.rows.len(), 1, "{relation}");
-        assert_eq!(rows.get(&rows.rows[0], "v"), Some("7"));
+        if cfg!(unix) {
+            let hive = root.0.join("lake*");
+            write_parquet(&hive.join("part=a").join("x.parquet"), "SELECT 7 AS v");
+            write_parquet(
+                &root.0.join("lake-other").join("part=b").join("y.parquet"),
+                "SELECT 8 AS v",
+            );
+            let relation = relation_sql(&hive).expect("hive relation");
+            let rows = duck::query_json(&format!("SELECT v FROM {relation}")).expect("hive query");
+            assert_eq!(rows.rows.len(), 1, "{relation}");
+            assert_eq!(rows.get(&rows.rows[0], "v"), Some("7"));
+        }
 
         // CSV folders too.
         let csv = root.0.join("csv[a]");
