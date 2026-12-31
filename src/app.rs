@@ -36,7 +36,7 @@ enum Screen {
     Idle,
     Loading { label: String },
     Ready { status: String },
-    Failed { message: String },
+    Failed,
 }
 
 /// Which results grid is in front. Describe fills Profile and leaves Data alone.
@@ -606,9 +606,7 @@ impl ParqApp {
             self.name_flash = None;
             return None;
         }
-        let Some(at) = started else {
-            return None;
-        };
+        let at = started?;
         let age = ctx.input(|i| i.time) - at;
         if age >= motion::ZAP_SECS {
             self.name_flash = None;
@@ -782,13 +780,13 @@ impl ParqApp {
     }
 
     fn raise_error(&mut self, message: String) {
-        self.error_banner = Some(message.clone());
-        self.screen = Screen::Failed { message };
+        self.error_banner = Some(message);
+        self.screen = Screen::Failed;
     }
 
     fn dismiss_error(&mut self) {
         self.error_banner = None;
-        if !matches!(self.screen, Screen::Failed { .. }) {
+        if !matches!(self.screen, Screen::Failed) {
             return;
         }
         if self.last_ok.is_empty() {
@@ -1009,7 +1007,7 @@ impl eframe::App for ParqApp {
                         }
                         ui.colored_label(color, rest);
                     }
-                    Screen::Failed { .. } => {
+                    Screen::Failed => {
                         ui.colored_label(motion::tint(theme::err(), bolt), "failed");
                     }
                 });
@@ -2878,8 +2876,8 @@ mod tests {
             app.open_data_file(p.clone());
             app.wait_until_settled();
             assert!(app.inflight.is_none(), "timed out opening {f}");
-            if let Screen::Failed { message } = &app.screen {
-                panic!("error opening {f}: {message}");
+            if let Screen::Failed = &app.screen {
+                panic!("error opening {f}: {:?}", app.error_banner);
             }
             assert!(app.result.is_some(), "no result for {f}");
             let r = app.result.as_ref().unwrap();
@@ -2924,7 +2922,10 @@ mod tests {
         app.open_data_file(PathBuf::from("this-file-does-not-exist.parquet"));
         assert!(app.inflight.is_none());
         match &app.screen {
-            Screen::Failed { message } => assert!(message.contains("not found"), "{message}"),
+            Screen::Failed => {
+                let message = app.error_banner.as_deref().unwrap_or_default();
+                assert!(message.contains("not found"), "{message}");
+            }
             other => panic!("expected a failure, got {other:?}"),
         }
     }
@@ -2932,8 +2933,10 @@ mod tests {
     #[test]
     fn query_runs_without_blocking_the_caller() {
         crate::duck::require_duckdb();
-        let mut app = ParqApp::default();
-        app.sql = "SELECT 7 AS n".into();
+        let mut app = ParqApp {
+            sql: "SELECT 7 AS n".into(),
+            ..Default::default()
+        };
         app.run_sql();
         assert!(
             matches!(app.screen, Screen::Loading { .. }),
@@ -3167,7 +3170,10 @@ mod tests {
 
         app.accept_drop(txt);
         match &app.screen {
-            Screen::Failed { message } => assert!(message.contains("unsupported"), "{message}"),
+            Screen::Failed => {
+                let message = app.error_banner.as_deref().unwrap_or_default();
+                assert!(message.contains("unsupported"), "{message}");
+            }
             other => panic!("expected a rejection, got {other:?}"),
         }
     }
@@ -3186,8 +3192,10 @@ mod tests {
         restored.load_prefs(&store);
         assert!(restored.derive_columns);
 
-        let mut off = ParqApp::default();
-        off.derive_columns = true;
+        let mut off = ParqApp {
+            derive_columns: true,
+            ..Default::default()
+        };
         off.load_prefs(&MemStore(std::collections::HashMap::new()));
         assert!(
             off.derive_columns,
@@ -3575,7 +3583,7 @@ mod tests {
             "shift before the first sort is just the first sort"
         );
 
-        let desc = next_sort(&[revenue.clone()], "revenue", true);
+        let desc = next_sort(std::slice::from_ref(&revenue), "revenue", true);
         assert_eq!(desc, vec![key("revenue", true)]);
         assert_eq!(sort_mark(&desc, "revenue"), " ▼");
         assert_eq!(sort_hover(&[], "revenue"), "Click to sort");
@@ -3648,15 +3656,20 @@ mod tests {
 
     #[test]
     fn dismiss_restores_the_short_status_and_keeps_the_grid() {
-        let mut app = ParqApp::default();
-        app.result = Some(tiny_result("n", "1"));
+        let mut app = ParqApp {
+            result: Some(tiny_result("n", "1")),
+            ..Default::default()
+        };
         app.note_ready("✓ query  ·  1 cols".into());
         let message = "Parser Error: syntax error at or near \"FORM\"".to_string();
         app.apply_output(JobOutput::Sql(Err(message.clone())));
         assert_eq!(app.error_banner.as_deref(), Some(message.as_str()));
         assert!(app.result.is_some(), "a failed query leaves the grid up");
         match &app.screen {
-            Screen::Failed { message } => assert!(message.contains("FORM"), "{message}"),
+            Screen::Failed => {
+                let message = app.error_banner.as_deref().unwrap_or_default();
+                assert!(message.contains("FORM"), "{message}");
+            }
             other => panic!("expected a failure, got {other:?}"),
         }
 
@@ -3678,11 +3691,13 @@ mod tests {
 
     #[test]
     fn describe_keeps_the_data_grid() {
-        let mut app = ParqApp::default();
-        app.result = Some(tiny_result("revenue", "10"));
-        app.sort = vec![key("revenue", true)];
-        app.show_file_total = true;
-        app.sql = "SELECT * FROM data LIMIT 100".into();
+        let mut app = ParqApp {
+            result: Some(tiny_result("revenue", "10")),
+            sort: vec![key("revenue", true)],
+            show_file_total: true,
+            sql: "SELECT * FROM data LIMIT 100".into(),
+            ..Default::default()
+        };
 
         app.apply_describe(
             tiny_result("column_name", "revenue"),

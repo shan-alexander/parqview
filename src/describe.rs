@@ -417,7 +417,7 @@ fn detect_grain(cols: &[ColMeta], unique_map: &[(String, u64)], n: u64) -> Vec<S
     }
 
     let mut ranked: Vec<(String, u64)> = unique_map.to_vec();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
     let top: Vec<String> = ranked.into_iter().take(6).map(|(n, _)| n).collect();
 
     let mut pair: Vec<String> = Vec::new();
@@ -1050,8 +1050,8 @@ mod tests {
             .iter()
             .filter_map(|row| profile.get(row, "column_name"))
             .collect();
-        assert!(names.iter().any(|n| *n == "id"), "{names:?}");
-        assert!(names.iter().any(|n| *n == "revenue"), "{names:?}");
+        assert!(names.contains(&"id"), "{names:?}");
+        assert!(names.contains(&"revenue"), "{names:?}");
         assert!(
             names.iter().any(|n| n.contains("currency")),
             "expected a currency derive, {names:?}"

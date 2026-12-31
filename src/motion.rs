@@ -23,15 +23,13 @@ pub fn fade(ctx: &egui::Context, enabled: bool, id: egui::Id, on: bool) -> f32 {
 /// `None` means there is nothing to paint. Clears `started` when the flash
 /// ends or motion is turned off.
 pub fn zap(ctx: &egui::Context, enabled: bool, started: &mut Option<f64>) -> Option<f32> {
-    let Some(at) = *started else {
-        return None;
-    };
+    let at = (*started)?;
     if !enabled {
         *started = None;
         return None;
     }
     let age = ctx.input(|i| i.time) - at;
-    if !(age >= 0.0 && age < ZAP_SECS) {
+    if !(0.0..ZAP_SECS).contains(&age) {
         *started = None;
         return None;
     }
