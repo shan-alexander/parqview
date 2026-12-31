@@ -350,31 +350,74 @@ fn unique_counts(cols: &[ColMeta], agg: &QueryResult) -> Vec<(String, u64)> {
         .collect()
 }
 
-fn filled_predicate(qn: &str, dtype: &str) -> String {
-    let dt = dtype.to_ascii_lowercase();
-    if dt.contains("list") || dt.contains("array") {
-        format!("{qn} IS NOT NULL AND len({qn}) > 0")
-    } else if dt.contains("varchar")
-        || dt.contains("string")
-        || dt.contains("text")
-        || dt.contains("json")
-        || dt.contains("uuid")
-    {
-        format!("{qn} IS NOT NULL AND trim(cast({qn} AS VARCHAR)) <> ''")
+/// How a column is profiled, decided by its outer SQL type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileType {
+    Numeric,
+    Text,
+    List,
+    Other,
+}
+
+/// Classify a DuckDB type without looking inside nested fields or enum values.
+/// DuckDB describes lists and arrays with a trailing pair of brackets, as in
+/// `INTEGER[]` or `INTEGER[2]`, so the suffix takes precedence over the element type.
+fn profile_type(dtype: &str) -> ProfileType {
+    let dtype = dtype.trim();
+    if let Some(before) = dtype.strip_suffix(']') {
+        if let Some((_, size)) = before.rsplit_once('[') {
+            if size.bytes().all(|b| b.is_ascii_digit()) {
+                return ProfileType::List;
+            }
+        }
+    }
+    let base = dtype.split_once('(').map_or(dtype, |(base, _)| base).trim();
+    const NUMERIC: &[&str] = &[
+        "tinyint",
+        "smallint",
+        "integer",
+        "int",
+        "bigint",
+        "hugeint",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "uhugeint",
+        "float",
+        "real",
+        "double",
+        "double precision",
+        "decimal",
+        "numeric",
+    ];
+    const TEXT: &[&str] = &[
+        "varchar", "string", "text", "char", "bpchar", "json", "uuid",
+    ];
+    let matches = |names: &[&str]| names.iter().any(|name| base.eq_ignore_ascii_case(name));
+    if matches(NUMERIC) {
+        ProfileType::Numeric
+    } else if matches(TEXT) {
+        ProfileType::Text
+    } else if matches(&["list", "array"]) {
+        ProfileType::List
     } else {
-        format!("{qn} IS NOT NULL")
+        ProfileType::Other
+    }
+}
+
+fn filled_predicate(qn: &str, dtype: &str) -> String {
+    match profile_type(dtype) {
+        ProfileType::List => format!("{qn} IS NOT NULL AND len({qn}) > 0"),
+        ProfileType::Text => {
+            format!("{qn} IS NOT NULL AND trim(cast({qn} AS VARCHAR)) <> ''")
+        }
+        ProfileType::Numeric | ProfileType::Other => format!("{qn} IS NOT NULL"),
     }
 }
 
 fn is_numeric_type(dtype: &str) -> bool {
-    let d = dtype.to_ascii_lowercase();
-    d.contains("int")
-        || d.contains("float")
-        || d.contains("double")
-        || d.contains("decimal")
-        || d.contains("numeric")
-        || d.contains("hugeint")
-        || d == "real"
+    profile_type(dtype) == ProfileType::Numeric
 }
 
 fn detect_grain(cols: &[ColMeta], unique_map: &[(String, u64)], n: u64) -> Vec<String> {
@@ -966,6 +1009,113 @@ mod tests {
         let (r, summary) = describe_table(&p, true, None).expect("describe dir");
         assert!(!r.rows.is_empty(), "expected profile rows");
         assert!(summary.contains("describe"), "{summary}");
+    }
+
+    #[test]
+    fn profile_uses_the_outer_type_of_nested_columns() {
+        duck::require_duckdb();
+        let root = temp_workspace();
+        let path = root.0.join("nested.parquet");
+        write_parquet(
+            &path,
+            r#"SELECT * FROM (VALUES
+                (1, {'playlist': 'a', 'count': 2}, [1, 2], MAP {'list': 1}, INTERVAL 1 DAY, 'x'),
+                (2, {'playlist': 'b', 'count': 4}, [], MAP {'list': 2}, INTERVAL 2 DAY, ''),
+                (3, NULL, NULL, NULL, NULL, NULL)
+            ) AS t(id, details, numbers, lookup, duration, note)"#,
+        );
+        let (profile, _) = describe_table(&path, false, None).expect("profile nested columns");
+        let row = |name: &str| {
+            profile
+                .rows
+                .iter()
+                .find(|row| {
+                    profile.get(row, "column_name") == Some(name)
+                        && profile.get(row, "metric_type") == Some("column_profile")
+                })
+                .unwrap_or_else(|| panic!("missing {name}: {profile:?}"))
+        };
+        let id = row("id");
+        for (stat, expected) in [("avg", 2.0), ("min", 1.0), ("max", 3.0)] {
+            let actual: f64 = profile.get(id, stat).unwrap().parse().unwrap();
+            assert_eq!(actual, expected, "id.{stat}");
+        }
+        for name in ["details", "numbers", "lookup", "duration", "note"] {
+            for stat in ["avg", "min", "q25", "q50", "q75", "max"] {
+                assert_eq!(
+                    profile.cell(row(name), stat),
+                    Some(&Cell::Text(String::new())),
+                    "{name}.{stat} is not a numeric statistic"
+                );
+            }
+        }
+        let coverage = |name: &str| -> f64 {
+            profile
+                .get(row(name), "coverage_rate")
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert!((coverage("details") - 0.6667).abs() < 0.0001);
+        assert!((coverage("lookup") - 0.6667).abs() < 0.0001);
+        assert!((coverage("numbers") - 0.3333).abs() < 0.0001);
+        assert!((coverage("note") - 0.3333).abs() < 0.0001);
+    }
+
+    #[test]
+    fn profile_recognizes_lists_and_arrays_only_at_the_outer_level() {
+        for ty in [
+            "INTEGER[]",
+            "VARCHAR[][]",
+            "INTEGER[2][3]",
+            "STRUCT(\"a[]\" INTEGER)[]",
+            "MAP(VARCHAR, INTEGER)[]",
+            "ENUM('a', 'b[]')[]",
+        ] {
+            assert_eq!(
+                filled_predicate("x", ty),
+                "x IS NOT NULL AND len(x) > 0",
+                "{ty}"
+            );
+            assert!(!is_numeric_type(ty), "{ty}");
+        }
+        for ty in [
+            "STRUCT(playlist VARCHAR)",
+            "STRUCT(\"array[]\" INTEGER)",
+            "MAP(VARCHAR, STRUCT(list INTEGER))",
+            "UNION(list INTEGER)",
+            "ENUM('a', 'list', 'x[]')",
+            "ENUM('it''s', 'array[]')",
+            "INTERVAL",
+        ] {
+            assert_eq!(filled_predicate("x", ty), "x IS NOT NULL", "{ty}");
+            assert!(!is_numeric_type(ty), "{ty}");
+        }
+        for ty in [
+            "TINYINT",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "HUGEINT",
+            "UTINYINT",
+            "USMALLINT",
+            "UINTEGER",
+            "UBIGINT",
+            "UHUGEINT",
+            "FLOAT",
+            "REAL",
+            "DOUBLE",
+            "DECIMAL(10,2)",
+        ] {
+            assert!(is_numeric_type(ty), "{ty}");
+        }
+        for ty in ["VARCHAR", "JSON", "UUID"] {
+            assert_eq!(
+                filled_predicate("x", ty),
+                "x IS NOT NULL AND trim(cast(x AS VARCHAR)) <> ''",
+                "{ty}"
+            );
+        }
     }
 
     #[test]
