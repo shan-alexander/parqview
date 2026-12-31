@@ -634,10 +634,55 @@ pub fn duckdb_path(path: &Path) -> String {
     text.replace('\\', "/")
 }
 
-/// Quote a filesystem path for a DuckDB string literal.
+/// Quote a filesystem path for a DuckDB string literal, without escaping glob
+/// characters. Use this when the quoted path is an ordinary string, such as
+/// the destination of `COPY`.
+#[cfg(test)]
 pub fn path_sql(path: &Path) -> String {
     let s = duckdb_path(path).replace('\'', "''");
     format!("'{s}'")
+}
+
+/// The path as DuckDB glob text that matches only this path. Not quoted for SQL.
+///
+/// DuckDB reads the paths given to its file readers as glob patterns.
+/// `*`, `?` and `[` in a file or folder name act as wildcards, so
+/// `sales*.csv` would also read `sales-2024.csv`, and `run[1].parquet` could
+/// read `run1.parquet`. Each one is wrapped in a character class so it only
+/// matches itself. `]` outside a class is already literal.
+pub(crate) fn literal_glob(path: &Path) -> String {
+    let path = duckdb_path(path);
+    if !path.contains(['*', '?', '[']) {
+        return path;
+    }
+    let extra = path
+        .chars()
+        .filter(|c| matches!(c, '*' | '?' | '['))
+        .count()
+        * 2;
+    let mut text = String::with_capacity(path.len() + extra);
+    for ch in path.chars() {
+        match ch {
+            '*' | '?' | '[' => {
+                text.push('[');
+                text.push(ch);
+                text.push(']');
+            }
+            _ => text.push(ch),
+        }
+    }
+    text
+}
+
+/// Quote the path of one chosen file for a DuckDB read, so that only that
+/// file is read even when its name or a parent folder has glob characters.
+///
+/// For example, `/data/it's [1].csv` becomes `'/data/it''s [[]1].csv'`.
+/// This escaping is only for file reads. An ordinary SQL string, such as the
+/// destination of `COPY`, needs only SQL quoting of [`duckdb_path`].
+pub(crate) fn read_path_sql(path: &Path) -> String {
+    let path = literal_glob(path).replace('\'', "''");
+    format!("'{path}'")
 }
 
 impl QueryResult {
