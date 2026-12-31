@@ -306,8 +306,15 @@ fn drop_session() {
     SESSION.with(|slot| *slot.borrow_mut() = None);
 }
 
-/// Column order follows the first object's key order (`serde_json` preserve_order).
+#[cfg(test)]
 fn columns_and_rows(arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<Cell>>)> {
+    cell_rows(arr, true)
+}
+
+/// Column order follows the first object's key order (`serde_json` preserve_order).
+/// Encoded results contain markers for bare non-finite numbers.
+/// Otherwise every string is text from the data.
+fn cell_rows(arr: &[Value], encoded: bool) -> Result<(Vec<String>, Vec<Vec<Cell>>)> {
     let mut columns: Vec<String> = Vec::new();
     if let Some(Value::Object(map)) = arr.first() {
         columns = map.keys().cloned().collect();
@@ -321,7 +328,7 @@ fn columns_and_rows(arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<Cell>>)> {
         let mut row = Vec::with_capacity(columns.len());
         for c in &columns {
             let cell = match map.get(c) {
-                Some(v) => json_cell(v),
+                Some(v) => json_cell(v, encoded),
                 None => Cell::Null,
             };
             row.push(cell);
@@ -331,18 +338,112 @@ fn columns_and_rows(arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<Cell>>)> {
     Ok((columns, rows))
 }
 
-fn json_cell(v: &Value) -> Cell {
+fn json_cell(v: &Value, encoded: bool) -> Cell {
     match v {
         Value::Null => Cell::Null,
         Value::Bool(b) => Cell::Bool(*b),
         Value::Number(n) => Cell::Number(n.to_string()),
         // Bare NaN / Infinity are rewritten into these strings before parse.
         // A quoted JSON string "NaN" does not use the prefix and stays text.
-        Value::String(s) if s == NONFINITE_NAN => Cell::Number("NaN".into()),
-        Value::String(s) if s == NONFINITE_INF => Cell::Number("Infinity".into()),
-        Value::String(s) if s == NONFINITE_NEG_INF => Cell::Number("-Infinity".into()),
+        Value::String(s) if encoded => {
+            if let Some(n) = nonfinite_name(s) {
+                Cell::Number(n.into())
+            } else if s.starts_with("\u{1}\u{1}") {
+                Cell::Text(s[1..].to_owned())
+            } else {
+                Cell::Text(s.clone())
+            }
+        }
         Value::String(s) => Cell::Text(s.clone()),
+        other if encoded => Cell::Text(restore_nonfinite_display(other.to_string())),
         other => Cell::Text(other.to_string()),
+    }
+}
+
+fn nonfinite_name(s: &str) -> Option<&'static str> {
+    match s {
+        NONFINITE_NAN => Some("NaN"),
+        NONFINITE_INF => Some("Infinity"),
+        NONFINITE_NEG_INF => Some("-Infinity"),
+        _ => None,
+    }
+}
+
+/// Index of the closing quote of a JSON string whose content starts at `start`,
+/// or the end of the input when there is none.
+fn json_string_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'"' => return i,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn json_string_is_key(bytes: &[u8], end: usize) -> bool {
+    let mut i = end + 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b':')
+}
+
+/// Show nested non-finite numbers as DuckDB writes them, and restore text
+/// that was escaped to distinguish it from the internal markers.
+fn restore_nonfinite_display(text: String) -> String {
+    const MARK: &str = r"\u0001";
+    if !text.contains(MARK) {
+        return text;
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let end = json_string_end(bytes, i + 1);
+        if end == bytes.len() {
+            break;
+        }
+        i = end + 1;
+        let content = &text[start + 1..end];
+        let Some(rest) = content.strip_prefix(MARK) else {
+            continue;
+        };
+        if json_string_is_key(bytes, end) {
+            continue;
+        }
+        let number = match rest {
+            "NaN" => Some("NaN"),
+            "Infinity" => Some("Infinity"),
+            "-Infinity" => Some("-Infinity"),
+            _ => None,
+        };
+        if number.is_some() || rest.starts_with(MARK) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last..start]);
+            if let Some(n) = number {
+                buf.push_str(n);
+                last = end + 1;
+            } else {
+                buf.push('"');
+                last = start + 1 + MARK.len();
+            }
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            buf
+        }
+        None => text,
     }
 }
 
@@ -356,11 +457,16 @@ const NONFINITE_NEG_INF: &str = "\u{1}-Infinity";
 /// DuckDB 1.4 writes the infinities as `1e999` and `-1e999`, which no `f64` can
 /// hold. All of them become numbers in the grid. A JSON string `"NaN"` is left as text.
 fn parse_duckdb_json(text: &str) -> Result<Value> {
+    parse_duckdb_json_encoded(text).map(|(value, _)| value)
+}
+
+fn parse_duckdb_json_encoded(text: &str) -> Result<(Value, bool)> {
     let normalized = normalize_nonfinite_json(text);
     // Not `from_str::<Value>`: that drops all but one of the columns that share a name.
     let mut de = serde_json::Deserializer::from_str(normalized.as_ref());
     de.deserialize_any(ResultSet)
         .and_then(|value| de.end().map(|()| value))
+        .map(|value| (value, matches!(normalized, Cow::Owned(_))))
         .with_context(|| format!("parse duckdb JSON:\n{text}"))
 }
 
@@ -479,7 +585,14 @@ fn unique_columns(mut names: Vec<String>) -> Vec<String> {
 }
 
 fn normalize_nonfinite_json(text: &str) -> Cow<'_, str> {
-    if !text.contains("NaN") && !text.contains("Infinity") && !text.contains("1e999") {
+    normalize_json(text, true)
+}
+
+fn normalize_json(text: &str, overflow_is_infinite: bool) -> Cow<'_, str> {
+    if !text.contains("NaN")
+        && !text.contains("Infinity")
+        && !(overflow_is_infinite && text.contains("1e999"))
+    {
         return Cow::Borrowed(text);
     }
     let bytes = text.as_bytes();
@@ -503,15 +616,28 @@ fn normalize_nonfinite_json(text: &str) -> Cow<'_, str> {
         if bytes[i] == b'"' {
             in_str = true;
             i += 1;
+            // Distinguish data that starts with the marker prefix from the
+            // markers themselves by adding one more prefix to that data.
+            let rest = &bytes[i..];
+            if rest.starts_with(br"\u0001") || rest.starts_with(&[1]) {
+                let end = json_string_end(bytes, i);
+                if !json_string_is_key(bytes, end) {
+                    out.push_str(&text[last..i]);
+                    out.push_str(r"\u0001");
+                    last = i;
+                }
+            }
             continue;
         }
         if let Some((len, replacement)) = nonfinite_at(bytes, i) {
-            changed = true;
-            out.push_str(&text[last..i]);
-            out.push_str(replacement);
-            i += len;
-            last = i;
-            continue;
+            if overflow_is_infinite || !bytes[i..i + len].ends_with(b"1e999") {
+                changed = true;
+                out.push_str(&text[last..i]);
+                out.push_str(replacement);
+                i += len;
+                last = i;
+                continue;
+            }
         }
         i += 1;
     }
@@ -598,10 +724,25 @@ pub(crate) fn pretty_json_text(s: &str) -> std::borrow::Cow<'_, str> {
     let looks_json =
         (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'));
     if looks_json {
-        if let Ok(v) = serde_json::from_str::<Value>(t) {
+        let mut encoded = false;
+        let parsed = serde_json::from_str::<Value>(t).or_else(|err| {
+            let normalized = normalize_json(t, false);
+            match normalized {
+                Cow::Owned(n) => {
+                    encoded = true;
+                    serde_json::from_str::<Value>(&n)
+                }
+                Cow::Borrowed(_) => Err(err),
+            }
+        });
+        if let Ok(v) = parsed {
             if matches!(v, Value::Object(_) | Value::Array(_)) {
                 if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-                    return std::borrow::Cow::Owned(pretty);
+                    return std::borrow::Cow::Owned(if encoded {
+                        restore_nonfinite_display(pretty)
+                    } else {
+                        pretty
+                    });
                 }
             }
         }
@@ -872,7 +1013,7 @@ impl DuckSession {
         if line.is_empty() {
             return Ok(empty_result(sql, elapsed_ms));
         }
-        let val: Value = parse_duckdb_json(&line)?;
+        let (val, encoded): (Value, bool) = parse_duckdb_json_encoded(&line)?;
         let arr = match val {
             Value::Array(a) => a,
             other => bail!("expected JSON array from duckdb, got {other}"),
@@ -888,7 +1029,7 @@ impl DuckSession {
                 sql: sql.to_string(),
             });
         }
-        let (columns, rows) = columns_and_rows(&arr)?;
+        let (columns, rows) = cell_rows(&arr, encoded)?;
         let n = rows.len() as u64;
         let types = infer_types(&columns, &rows);
         Ok(QueryResult {
@@ -2342,6 +2483,98 @@ mod tests {
         .expect("sort by the second key");
         assert_eq!(sorted.columns, r.columns);
         assert_eq!(sorted.rows[0], r.rows[1]);
+    }
+
+    #[test]
+    fn nested_nonfinite_numbers_are_shown_as_duckdb_writes_them() {
+        let line = r#"[{"list":[NaN,Infinity,-Infinity,1e999,-1e999,1.25,null],"obj":{"inner":[[NaN],{"x":-Infinity}],"text":["NaN","Infinity","-Infinity","\\u0001NaN"],"\u0001NaN":NaN},"empty":[],"key":{"\u0001Infinity":"plain"}}]"#;
+        let val = parse_duckdb_json(line).unwrap();
+        let (columns, rows) = columns_and_rows(val.as_array().unwrap()).unwrap();
+        let result = QueryResult {
+            columns,
+            rows,
+            ..Default::default()
+        };
+        let row = &result.rows[0];
+        assert_eq!(
+            result.get(row, "list"),
+            Some("[NaN,Infinity,-Infinity,Infinity,-Infinity,1.25,null]")
+        );
+        assert_eq!(
+            result.get(row, "obj"),
+            Some(
+                r#"{"inner":[[NaN],{"x":-Infinity}],"text":["NaN","Infinity","-Infinity","\\u0001NaN"],"\u0001NaN":NaN}"#
+            )
+        );
+        assert_eq!(result.get(row, "empty"), Some("[]"));
+        assert_eq!(
+            result.get(row, "key"),
+            Some(r#"{"\u0001Infinity":"plain"}"#)
+        );
+
+        let pretty = pretty_json_text(result.get(row, "obj").unwrap());
+        assert!(pretty.contains('\n'), "{pretty}");
+        assert!(pretty.contains("\"x\": -Infinity"), "{pretty}");
+        assert!(pretty.contains(r#""NaN""#), "{pretty}");
+        assert_eq!(pretty_json_text("[NaN, broken]"), "[NaN, broken]");
+    }
+
+    #[test]
+    fn duckdb_nested_nonfinite_values_are_readable() {
+        require_duckdb();
+        let r = query_json(
+            "SELECT ['NaN'::DOUBLE, 'Infinity'::DOUBLE, '-Infinity'::DOUBLE] AS items, \
+             {'inner': ['NaN'::FLOAT]} AS details, \
+             MAP {'reading': 'Infinity'::DOUBLE} AS lookup, \
+             ['NaN'::DOUBLE, 2.0]::DOUBLE[2] AS fixed, \
+             to_json(['-Infinity'::DOUBLE]) AS js, \
+             ['NaN', 'Infinity'] AS text_items, \
+             'NaN'::DOUBLE AS scalar",
+        )
+        .expect("nested non-finite doubles");
+        let row = &r.rows[0];
+        assert_eq!(r.get(row, "items"), Some("[NaN,Infinity,-Infinity]"));
+        assert_eq!(r.get(row, "details"), Some(r#"{"inner":[NaN]}"#));
+        assert_eq!(r.get(row, "lookup"), Some(r#"{"reading":Infinity}"#));
+        assert_eq!(r.get(row, "fixed"), Some("[NaN,2.0]"));
+        assert_eq!(r.get(row, "js"), Some("[-Infinity]"));
+        assert_eq!(r.get(row, "text_items"), Some(r#"["NaN","Infinity"]"#));
+        assert_eq!(r.get(row, "scalar"), Some("NaN"));
+    }
+
+    #[test]
+    fn text_that_matches_nonfinite_markers_stays_text() {
+        require_duckdb();
+        let r = query_json(
+            "SELECT chr(1) || 'NaN' AS text, \
+             [chr(1) || 'NaN', chr(1) || chr(1) || 'Infinity', chr(1) || 'other'] AS items, \
+             MAP { chr(1) || 'NaN': chr(1) || '-Infinity' } AS lookup, \
+             'NaN'::DOUBLE AS number \
+             UNION ALL \
+             SELECT chr(1) || 'Infinity', [chr(1) || 'NaN'], MAP { chr(1) || 'NaN': 'x' }, 2.0",
+        )
+        .expect("control characters and non-finite numbers");
+        assert_eq!(r.rows[0][0], Cell::Text("\u{1}NaN".into()));
+        assert_eq!(
+            r.rows[0][1],
+            Cell::Text(r#"["\u0001NaN","\u0001\u0001Infinity","\u0001other"]"#.into())
+        );
+        assert_eq!(
+            r.rows[0][2],
+            Cell::Text(r#"{"\u0001NaN":"\u0001-Infinity"}"#.into())
+        );
+        assert_eq!(r.rows[0][3], Cell::Number("NaN".into()));
+        assert_eq!(r.rows[1][0], Cell::Text("\u{1}Infinity".into()));
+
+        let plain = query_json("SELECT chr(1) || 'NaN' AS text, [chr(1) || 'Infinity'] AS items")
+            .expect("control characters without non-finite numbers");
+        assert_eq!(plain.rows[0][0], Cell::Text("\u{1}NaN".into()));
+        assert_eq!(plain.rows[0][1], Cell::Text(r#"["\u0001Infinity"]"#.into()));
+
+        let pretty = pretty_json_text(r#"{"x":NaN,"text":"\u0001NaN","key":1e999}"#);
+        assert!(pretty.contains("\"x\": NaN"), "{pretty}");
+        assert!(pretty.contains(r#""text": "\u0001NaN""#), "{pretty}");
+        assert!(pretty.contains(r#""key": 1e+999"#), "{pretty}");
     }
 
     #[test]
